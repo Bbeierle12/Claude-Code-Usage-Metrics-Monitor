@@ -3,6 +3,53 @@ use eframe::egui;
 use crate::types::MetricsState;
 
 pub fn render(ui: &mut egui::Ui, state: &MetricsState) {
+    let total_test_runs: u64 = state
+        .session_behaviors
+        .values()
+        .map(|behavior| behavior.test_runs)
+        .sum();
+    let total_test_failures: u64 = state
+        .session_behaviors
+        .values()
+        .map(|behavior| behavior.test_failures)
+        .sum();
+    let repo_files_changed: u64 = state
+        .session_behaviors
+        .values()
+        .map(|behavior| behavior.last_repo_files_changed)
+        .sum();
+    let repo_additions: u64 = state
+        .session_behaviors
+        .values()
+        .map(|behavior| behavior.last_repo_additions)
+        .sum();
+    let repo_deletions: u64 = state
+        .session_behaviors
+        .values()
+        .map(|behavior| behavior.last_repo_deletions)
+        .sum();
+
+    if total_test_runs > 0 || repo_files_changed > 0 {
+        ui.strong("Recovered Signals");
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if total_test_runs > 0 {
+                ui.label(format!("Tests run: {}", total_test_runs));
+                ui.label(" | ");
+                ui.label(format!("Failures: {}", total_test_failures));
+            }
+            if repo_files_changed > 0 {
+                if total_test_runs > 0 {
+                    ui.label(" | ");
+                }
+                ui.label(format!("Dirty files: {}", repo_files_changed));
+                ui.label(" | ");
+                ui.label(format!("+{} / -{}", repo_additions, repo_deletions));
+            }
+        });
+        ui.add_space(8.0);
+    }
+
     let tools = state.tools_sorted();
 
     if tools.is_empty() {

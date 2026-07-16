@@ -1,6 +1,7 @@
 use eframe::egui;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 use crate::parser;
 use crate::types::{format_tokens, MessageType};
@@ -67,29 +68,32 @@ fn scan_for_session(
         if path.is_dir() {
             scan_for_session(&path, session_id, events);
         } else if path.extension().is_some_and(|e| e == "jsonl") {
+            if !file_could_match_session(&path, session_id) {
+                continue;
+            }
             // Stream line-by-line instead of loading entire file
             let file = match File::open(&path) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
             let reader = BufReader::new(file);
+            let mut ctx = parser::ParseContext::for_path(&path);
             for line in reader.lines() {
                 let line = match line {
                     Ok(l) => l,
                     Err(_) => continue,
                 };
-                // Quick pre-filter: skip lines that don't contain this session ID
-                if !line.contains(session_id) {
-                    continue;
-                }
-                // Reuse the canonical parser
-                if let Some(rec) = parser::parse_line(&line) {
+                if let Some(rec) = parser::parse_line_with_context(&line, &mut ctx) {
                     if rec.session_id == session_id {
                         let (event_type, tokens, tool_name) = match rec.message_type {
                             MessageType::UserPrompt => (EventType::User, 0, None),
                             MessageType::Assistant => {
                                 let tool = rec.tool_names.first().cloned();
-                                (EventType::Assistant, rec.output_tokens, tool)
+                                (
+                                    EventType::Assistant,
+                                    rec.output_tokens + rec.reasoning_output_tokens,
+                                    tool,
+                                )
                             }
                             MessageType::ToolResult => (EventType::Tool, 0, None),
                         };
@@ -104,6 +108,12 @@ fn scan_for_session(
             }
         }
     }
+}
+
+fn file_could_match_session(path: &Path, session_id: &str) -> bool {
+    parser::derive_session_id_from_path(path)
+        .map(|id| id == session_id)
+        .unwrap_or(true)
 }
 
 /// Render a session timeline detail panel.

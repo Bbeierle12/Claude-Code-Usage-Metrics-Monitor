@@ -5,19 +5,22 @@ use rusqlite::{params, Connection};
 
 use crate::config;
 use crate::parser;
-use crate::types::{MessageRecord, MessageType, MetricsState, ProjectMetrics, SessionMetrics};
+use crate::types::{
+    EnrichmentSnapshot, MessageRecord, MessageType, MetricsState, ProjectMetrics, SessionMetrics,
+};
 
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 6;
 
 /// A row from the daily_metrics table.
 #[derive(Debug, Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub struct DailyRow {
     pub date: String,
     pub project: String,
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub message_count: u64,
@@ -28,7 +31,11 @@ pub struct DailyRow {
 impl DailyRow {
     #[allow(dead_code)]
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.reasoning_output_tokens
+            + self.cache_creation_tokens
+            + self.cache_read_tokens
     }
 }
 
@@ -79,6 +86,7 @@ impl Storage {
                     model        TEXT NOT NULL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                     message_count INTEGER NOT NULL DEFAULT 0,
@@ -97,6 +105,7 @@ impl Storage {
                     last_seen    TEXT NOT NULL,
                     input_tokens INTEGER NOT NULL DEFAULT 0,
                     output_tokens INTEGER NOT NULL DEFAULT 0,
+                    reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
                     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
                     message_count INTEGER NOT NULL DEFAULT 0,
@@ -168,12 +177,191 @@ impl Storage {
                      count INTEGER DEFAULT 0,
                      error_count INTEGER DEFAULT 0,
                      PRIMARY KEY (date, category)
-                 );",
+                 );
+
+                 CREATE TABLE IF NOT EXISTS session_enrichment_snapshots (
+                     session_id TEXT PRIMARY KEY,
+                     date TEXT NOT NULL,
+                     timestamp TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     branch TEXT,
+                     repo_files_changed INTEGER,
+                     repo_additions INTEGER,
+                     repo_deletions INTEGER,
+                     repo_staged_files INTEGER,
+                     repo_unstaged_files INTEGER,
+                     repo_untracked_files INTEGER,
+                     head_commit_short TEXT,
+                     upstream_name TEXT,
+                     upstream_ahead INTEGER,
+                     upstream_behind INTEGER,
+                     last_command TEXT,
+                     test_total INTEGER,
+                     test_passed INTEGER,
+                     test_failed INTEGER
+                 );
+
+                 CREATE TABLE IF NOT EXISTS session_enrichment_history (
+                     session_id TEXT NOT NULL,
+                     date TEXT NOT NULL,
+                     timestamp TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     branch TEXT,
+                     repo_files_changed INTEGER,
+                     repo_additions INTEGER,
+                     repo_deletions INTEGER,
+                     repo_staged_files INTEGER,
+                     repo_unstaged_files INTEGER,
+                     repo_untracked_files INTEGER,
+                     head_commit_short TEXT,
+                     upstream_name TEXT,
+                     upstream_ahead INTEGER,
+                     upstream_behind INTEGER,
+                     last_command TEXT,
+                     test_total INTEGER,
+                     test_passed INTEGER,
+                     test_failed INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_date ON session_enrichment_snapshots(date);
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_history_session ON session_enrichment_history(session_id, timestamp);
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_history_date ON session_enrichment_history(date);",
             )?;
+        }
+
+        if (1..4).contains(&version) {
+            self.conn.execute_batch(
+                "ALTER TABLE daily_metrics ADD COLUMN reasoning_output_tokens INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE sessions ADD COLUMN reasoning_output_tokens INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+
+        if version < 5 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_enrichment_snapshots (
+                     session_id TEXT PRIMARY KEY,
+                     date TEXT NOT NULL,
+                     timestamp TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     branch TEXT,
+                     repo_files_changed INTEGER,
+                     repo_additions INTEGER,
+                     repo_deletions INTEGER,
+                     repo_staged_files INTEGER,
+                     repo_unstaged_files INTEGER,
+                     repo_untracked_files INTEGER,
+                     head_commit_short TEXT,
+                     upstream_name TEXT,
+                     upstream_ahead INTEGER,
+                     upstream_behind INTEGER,
+                     last_command TEXT,
+                     test_total INTEGER,
+                     test_passed INTEGER,
+                     test_failed INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_date ON session_enrichment_snapshots(date);",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_staged_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_unstaged_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_untracked_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "head_commit_short",
+                "TEXT",
+            )?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_name", "TEXT")?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_ahead", "INTEGER")?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_behind", "INTEGER")?;
+        }
+
+        if version == 5 {
+            self.conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS session_enrichment_history (
+                     session_id TEXT NOT NULL,
+                     date TEXT NOT NULL,
+                     timestamp TEXT NOT NULL,
+                     cwd TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     branch TEXT,
+                     repo_files_changed INTEGER,
+                     repo_additions INTEGER,
+                     repo_deletions INTEGER,
+                     repo_staged_files INTEGER,
+                     repo_unstaged_files INTEGER,
+                     repo_untracked_files INTEGER,
+                     head_commit_short TEXT,
+                     upstream_name TEXT,
+                     upstream_ahead INTEGER,
+                     upstream_behind INTEGER,
+                     last_command TEXT,
+                     test_total INTEGER,
+                     test_passed INTEGER,
+                     test_failed INTEGER
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_history_session ON session_enrichment_history(session_id, timestamp);
+                 CREATE INDEX IF NOT EXISTS idx_enrichment_history_date ON session_enrichment_history(date);",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_staged_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_unstaged_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "repo_untracked_files",
+                "INTEGER",
+            )?;
+            self.ensure_column(
+                "session_enrichment_snapshots",
+                "head_commit_short",
+                "TEXT",
+            )?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_name", "TEXT")?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_ahead", "INTEGER")?;
+            self.ensure_column("session_enrichment_snapshots", "upstream_behind", "INTEGER")?;
         }
 
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        Ok(())
+    }
+
+    fn ensure_column(
+        &self,
+        table: &str,
+        column: &str,
+        column_type: &str,
+    ) -> rusqlite::Result<()> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = self.conn.prepare(&pragma)?;
+        let exists = stmt.query_map([], |row| row.get::<_, String>(1))?.any(|name| {
+            name.map(|value| value == column).unwrap_or(false)
+        });
+
+        if !exists {
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {column_type}");
+            self.conn.execute(&sql, [])?;
+        }
+
         Ok(())
     }
 
@@ -183,11 +371,12 @@ impl Storage {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO daily_metrics (date, project, model, input_tokens, output_tokens,
-                 cache_creation_tokens, cache_read_tokens, message_count, session_count, tool_counts)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+                 reasoning_output_tokens, cache_creation_tokens, cache_read_tokens, message_count, session_count, tool_counts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)
                  ON CONFLICT(date, project, model) DO UPDATE SET
                    input_tokens = input_tokens + excluded.input_tokens,
                    output_tokens = output_tokens + excluded.output_tokens,
+                   reasoning_output_tokens = reasoning_output_tokens + excluded.reasoning_output_tokens,
                    cache_creation_tokens = cache_creation_tokens + excluded.cache_creation_tokens,
                    cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
                    message_count = message_count + excluded.message_count",
@@ -215,6 +404,7 @@ impl Storage {
                     &rec.model,
                     rec.input_tokens,
                     rec.output_tokens,
+                    rec.reasoning_output_tokens,
                     rec.cache_creation_tokens,
                     rec.cache_read_tokens,
                     1u64, // message_count increment
@@ -231,14 +421,14 @@ impl Storage {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO sessions (session_id, date, project, model, branch,
-                 first_seen, last_seen, input_tokens, output_tokens,
+                 first_seen, last_seen, input_tokens, output_tokens, reasoning_output_tokens,
                  cache_creation_tokens, cache_read_tokens, message_count, tool_counts,
                  user_message_count, tool_result_count, tool_error_count,
                  assistant_text_length, user_text_length, assistant_message_count,
                  turn_count, idle_gap_count, total_idle_secs,
                  assistant_word_count, user_word_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                         ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                         ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
                  ON CONFLICT(session_id) DO UPDATE SET
                    model = CASE WHEN excluded.model != 'unknown' AND excluded.model != ''
                                 THEN excluded.model ELSE sessions.model END,
@@ -246,6 +436,7 @@ impl Storage {
                    last_seen = MAX(sessions.last_seen, excluded.last_seen),
                    input_tokens = sessions.input_tokens + excluded.input_tokens,
                    output_tokens = sessions.output_tokens + excluded.output_tokens,
+                   reasoning_output_tokens = sessions.reasoning_output_tokens + excluded.reasoning_output_tokens,
                    cache_creation_tokens = sessions.cache_creation_tokens + excluded.cache_creation_tokens,
                    cache_read_tokens = sessions.cache_read_tokens + excluded.cache_read_tokens,
                    message_count = sessions.message_count + excluded.message_count,
@@ -294,6 +485,7 @@ impl Storage {
                     &ts_str,
                     rec.input_tokens,
                     rec.output_tokens,
+                    rec.reasoning_output_tokens,
                     rec.cache_creation_tokens,
                     rec.cache_read_tokens,
                     1u64,
@@ -322,6 +514,112 @@ impl Storage {
         Ok(())
     }
 
+    pub fn persist_enrichment_snapshots(
+        &self,
+        snapshots: &[EnrichmentSnapshot],
+    ) -> rusqlite::Result<()> {
+        if snapshots.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO session_enrichment_snapshots (
+                     session_id, date, timestamp, cwd, source, branch,
+                     repo_files_changed, repo_additions, repo_deletions,
+                     repo_staged_files, repo_unstaged_files, repo_untracked_files,
+                     head_commit_short, upstream_name, upstream_ahead, upstream_behind,
+                     last_command, test_total, test_passed, test_failed
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     date = excluded.date,
+                     timestamp = excluded.timestamp,
+                     cwd = excluded.cwd,
+                     source = excluded.source,
+                     branch = excluded.branch,
+                     repo_files_changed = excluded.repo_files_changed,
+                     repo_additions = excluded.repo_additions,
+                     repo_deletions = excluded.repo_deletions,
+                     repo_staged_files = excluded.repo_staged_files,
+                     repo_unstaged_files = excluded.repo_unstaged_files,
+                     repo_untracked_files = excluded.repo_untracked_files,
+                     head_commit_short = excluded.head_commit_short,
+                     upstream_name = excluded.upstream_name,
+                     upstream_ahead = excluded.upstream_ahead,
+                     upstream_behind = excluded.upstream_behind,
+                     last_command = excluded.last_command,
+                     test_total = excluded.test_total,
+                     test_passed = excluded.test_passed,
+                     test_failed = excluded.test_failed",
+            )?;
+
+            for snapshot in snapshots {
+                stmt.execute(params![
+                    &snapshot.session_id,
+                    snapshot.timestamp.format("%Y-%m-%d").to_string(),
+                    snapshot.timestamp.to_rfc3339(),
+                    &snapshot.cwd,
+                    &snapshot.source,
+                    snapshot.branch.as_deref(),
+                    snapshot.repo_files_changed,
+                    snapshot.repo_additions,
+                    snapshot.repo_deletions,
+                    snapshot.repo_staged_files,
+                    snapshot.repo_unstaged_files,
+                    snapshot.repo_untracked_files,
+                    snapshot.head_commit_short.as_deref(),
+                    snapshot.upstream_name.as_deref(),
+                    snapshot.upstream_ahead,
+                    snapshot.upstream_behind,
+                    snapshot.last_command.as_deref(),
+                    snapshot.test_total,
+                    snapshot.test_passed,
+                    snapshot.test_failed,
+                ])?;
+            }
+
+            let mut history_stmt = tx.prepare_cached(
+                "INSERT INTO session_enrichment_history (
+                     session_id, date, timestamp, cwd, source, branch,
+                     repo_files_changed, repo_additions, repo_deletions,
+                     repo_staged_files, repo_unstaged_files, repo_untracked_files,
+                     head_commit_short, upstream_name, upstream_ahead, upstream_behind,
+                     last_command, test_total, test_passed, test_failed
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+            )?;
+
+            for snapshot in snapshots {
+                history_stmt.execute(params![
+                    &snapshot.session_id,
+                    snapshot.timestamp.format("%Y-%m-%d").to_string(),
+                    snapshot.timestamp.to_rfc3339(),
+                    &snapshot.cwd,
+                    &snapshot.source,
+                    snapshot.branch.as_deref(),
+                    snapshot.repo_files_changed,
+                    snapshot.repo_additions,
+                    snapshot.repo_deletions,
+                    snapshot.repo_staged_files,
+                    snapshot.repo_unstaged_files,
+                    snapshot.repo_untracked_files,
+                    snapshot.head_commit_short.as_deref(),
+                    snapshot.upstream_name.as_deref(),
+                    snapshot.upstream_ahead,
+                    snapshot.upstream_behind,
+                    snapshot.last_command.as_deref(),
+                    snapshot.test_total,
+                    snapshot.test_passed,
+                    snapshot.test_failed,
+                ])?;
+            }
+        }
+
+        tx.commit()
+    }
+
     /// Clear all data for the given dates, then insert fresh records.
     /// This avoids double-counting when the same JSONL data is re-read on restart.
     pub fn rebuild_from_records(&self, records: &[MessageRecord]) -> rusqlite::Result<()> {
@@ -341,6 +639,14 @@ impl Storage {
         for date in &dates {
             tx.execute("DELETE FROM daily_metrics WHERE date = ?1", params![date])?;
             tx.execute("DELETE FROM sessions WHERE date = ?1", params![date])?;
+            tx.execute(
+                "DELETE FROM session_enrichment_snapshots WHERE date = ?1",
+                params![date],
+            )?;
+            tx.execute(
+                "DELETE FROM session_enrichment_history WHERE date = ?1",
+                params![date],
+            )?;
         }
 
         tx.commit()?;
@@ -352,19 +658,21 @@ impl Storage {
     }
 
     /// Load today's data into a MetricsState (for fast startup).
+    #[allow(dead_code)]
     pub fn load_today(&self) -> rusqlite::Result<Option<MetricsState>> {
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         self.load_date(&today)
     }
 
     /// Load a single day's data into a MetricsState.
+    #[allow(dead_code)]
     fn load_date(&self, date: &str) -> rusqlite::Result<Option<MetricsState>> {
         let mut state = MetricsState::default();
         let mut found = false;
 
         // Load daily_metrics
         let mut stmt = self.conn.prepare(
-            "SELECT project, model, input_tokens, output_tokens,
+            "SELECT project, model, input_tokens, output_tokens, reasoning_output_tokens,
                     cache_creation_tokens, cache_read_tokens, message_count, session_count
              FROM daily_metrics WHERE date = ?1",
         )?;
@@ -375,12 +683,14 @@ impl Storage {
             let model: String = row.get(1)?;
             let input: u64 = row.get(2)?;
             let output: u64 = row.get(3)?;
-            let cache_creation: u64 = row.get(4)?;
-            let cache_read: u64 = row.get(5)?;
-            let msg_count: u64 = row.get(6)?;
+            let reasoning_output: u64 = row.get(4)?;
+            let cache_creation: u64 = row.get(5)?;
+            let cache_read: u64 = row.get(6)?;
+            let msg_count: u64 = row.get(7)?;
 
             state.total_input += input;
             state.total_output += output;
+            state.total_reasoning_output += reasoning_output;
             state.total_cache_creation += cache_creation;
             state.total_cache_read += cache_read;
             state.total_messages += msg_count;
@@ -394,12 +704,14 @@ impl Storage {
                 });
             pm.input_tokens += input;
             pm.output_tokens += output;
+            pm.reasoning_output_tokens += reasoning_output;
             pm.cache_creation_tokens += cache_creation;
             pm.cache_read_tokens += cache_read;
 
             let mm = state.models.entry(model).or_default();
             mm.input_tokens += input;
             mm.output_tokens += output;
+            mm.reasoning_output_tokens += reasoning_output;
             mm.cache_creation_tokens += cache_creation;
             mm.cache_read_tokens += cache_read;
             mm.message_count += msg_count;
@@ -408,7 +720,7 @@ impl Storage {
         // Load sessions for this date
         let mut stmt = self.conn.prepare(
             "SELECT session_id, project, model, branch, first_seen, last_seen,
-                    input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+                    input_tokens, output_tokens, reasoning_output_tokens, cache_creation_tokens, cache_read_tokens,
                     message_count,
                     user_message_count, tool_result_count, tool_error_count,
                     assistant_text_length, user_text_length, assistant_message_count,
@@ -427,9 +739,10 @@ impl Storage {
             let last_seen: String = row.get(5)?;
             let input: u64 = row.get(6)?;
             let output: u64 = row.get(7)?;
-            let cache_creation: u64 = row.get(8)?;
-            let cache_read: u64 = row.get(9)?;
-            let msg_count: u64 = row.get(10)?;
+            let reasoning_output: u64 = row.get(8)?;
+            let cache_creation: u64 = row.get(9)?;
+            let cache_read: u64 = row.get(10)?;
+            let msg_count: u64 = row.get(11)?;
 
             let first_ts = first_seen
                 .parse()
@@ -460,23 +773,105 @@ impl Storage {
                     last_seen: last_ts,
                     input_tokens: input,
                     output_tokens: output,
+                    reasoning_output_tokens: reasoning_output,
                     cache_creation_tokens: cache_creation,
                     cache_read_tokens: cache_read,
                     message_count: msg_count,
                     branch,
-                    user_message_count: row.get(11)?,
-                    tool_result_count: row.get(12)?,
-                    tool_error_count: row.get(13)?,
-                    assistant_text_length: row.get(14)?,
-                    user_text_length: row.get(15)?,
-                    assistant_message_count: row.get(16)?,
-                    turn_count: row.get(17)?,
-                    idle_gap_count: row.get(18)?,
-                    total_idle_secs: row.get(19)?,
-                    assistant_word_count: row.get(20)?,
-                    user_word_count: row.get(21)?,
+                    user_message_count: row.get(12)?,
+                    tool_result_count: row.get(13)?,
+                    tool_error_count: row.get(14)?,
+                    assistant_text_length: row.get(15)?,
+                    user_text_length: row.get(16)?,
+                    assistant_message_count: row.get(17)?,
+                    turn_count: row.get(18)?,
+                    idle_gap_count: row.get(19)?,
+                    total_idle_secs: row.get(20)?,
+                    assistant_word_count: row.get(21)?,
+                    user_word_count: row.get(22)?,
                 },
             );
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, timestamp, cwd, source, branch,
+                    repo_files_changed, repo_additions, repo_deletions,
+                    repo_staged_files, repo_unstaged_files, repo_untracked_files,
+                    head_commit_short, upstream_name, upstream_ahead, upstream_behind,
+                    last_command, test_total, test_passed, test_failed
+             FROM session_enrichment_snapshots WHERE date = ?1",
+        )?;
+        let mut rows = stmt.query(params![date])?;
+        while let Some(row) = rows.next()? {
+            found = true;
+            let session_id: String = row.get(0)?;
+            let timestamp: String = row.get(1)?;
+            let snapshot = EnrichmentSnapshot {
+                session_id: session_id.clone(),
+                timestamp: timestamp
+                    .parse()
+                    .unwrap_or_else(|_| chrono::Utc::now()),
+                cwd: row.get(2)?,
+                source: row.get(3)?,
+                branch: row.get::<_, Option<String>>(4)?,
+                repo_files_changed: row.get::<_, Option<u64>>(5)?,
+                repo_additions: row.get::<_, Option<u64>>(6)?,
+                repo_deletions: row.get::<_, Option<u64>>(7)?,
+                repo_staged_files: row.get::<_, Option<u64>>(8)?,
+                repo_unstaged_files: row.get::<_, Option<u64>>(9)?,
+                repo_untracked_files: row.get::<_, Option<u64>>(10)?,
+                head_commit_short: row.get::<_, Option<String>>(11)?,
+                upstream_name: row.get::<_, Option<String>>(12)?,
+                upstream_ahead: row.get::<_, Option<u64>>(13)?,
+                upstream_behind: row.get::<_, Option<u64>>(14)?,
+                last_command: row.get::<_, Option<String>>(15)?,
+                test_total: row.get::<_, Option<u64>>(16)?,
+                test_passed: row.get::<_, Option<u64>>(17)?,
+                test_failed: row.get::<_, Option<u64>>(18)?,
+            };
+            state.enrichment_snapshots.insert(session_id, snapshot);
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, timestamp, cwd, source, branch,
+                    repo_files_changed, repo_additions, repo_deletions,
+                    repo_staged_files, repo_unstaged_files, repo_untracked_files,
+                    head_commit_short, upstream_name, upstream_ahead, upstream_behind,
+                    last_command, test_total, test_passed, test_failed
+             FROM session_enrichment_history WHERE date = ?1 ORDER BY timestamp",
+        )?;
+        let mut rows = stmt.query(params![date])?;
+        while let Some(row) = rows.next()? {
+            let session_id: String = row.get(0)?;
+            let timestamp: String = row.get(1)?;
+            let snapshot = EnrichmentSnapshot {
+                session_id: session_id.clone(),
+                timestamp: timestamp
+                    .parse()
+                    .unwrap_or_else(|_| chrono::Utc::now()),
+                cwd: row.get(2)?,
+                source: row.get(3)?,
+                branch: row.get::<_, Option<String>>(4)?,
+                repo_files_changed: row.get::<_, Option<u64>>(5)?,
+                repo_additions: row.get::<_, Option<u64>>(6)?,
+                repo_deletions: row.get::<_, Option<u64>>(7)?,
+                repo_staged_files: row.get::<_, Option<u64>>(8)?,
+                repo_unstaged_files: row.get::<_, Option<u64>>(9)?,
+                repo_untracked_files: row.get::<_, Option<u64>>(10)?,
+                head_commit_short: row.get::<_, Option<String>>(11)?,
+                upstream_name: row.get::<_, Option<String>>(12)?,
+                upstream_ahead: row.get::<_, Option<u64>>(13)?,
+                upstream_behind: row.get::<_, Option<u64>>(14)?,
+                last_command: row.get::<_, Option<String>>(15)?,
+                test_total: row.get::<_, Option<u64>>(16)?,
+                test_passed: row.get::<_, Option<u64>>(17)?,
+                test_failed: row.get::<_, Option<u64>>(18)?,
+            };
+            state
+                .enrichment_history
+                .entry(session_id)
+                .or_default()
+                .push(snapshot);
         }
 
         if !found {
@@ -490,7 +885,7 @@ impl Storage {
     #[cfg(test)]
     pub fn query_daily_range(&self, start: &str, end: &str) -> rusqlite::Result<Vec<DailyRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT date, project, model, input_tokens, output_tokens,
+            "SELECT date, project, model, input_tokens, output_tokens, reasoning_output_tokens,
                     cache_creation_tokens, cache_read_tokens, message_count, session_count,
                     COALESCE(tool_counts, '{}')
              FROM daily_metrics WHERE date >= ?1 AND date <= ?2
@@ -503,11 +898,12 @@ impl Storage {
                 model: row.get(2)?,
                 input_tokens: row.get(3)?,
                 output_tokens: row.get(4)?,
-                cache_creation_tokens: row.get(5)?,
-                cache_read_tokens: row.get(6)?,
-                message_count: row.get(7)?,
-                session_count: row.get(8)?,
-                tool_counts: row.get(9)?,
+                reasoning_output_tokens: row.get(5)?,
+                cache_creation_tokens: row.get(6)?,
+                cache_read_tokens: row.get(7)?,
+                message_count: row.get(8)?,
+                session_count: row.get(9)?,
+                tool_counts: row.get(10)?,
             })
         })?;
         rows.collect()
@@ -517,7 +913,7 @@ impl Storage {
     pub fn daily_totals(&self, start: &str, end: &str) -> rusqlite::Result<Vec<(String, u64, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT date,
-                    SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens),
+                    SUM(input_tokens + output_tokens + reasoning_output_tokens + cache_creation_tokens + cache_read_tokens),
                     SUM(message_count)
              FROM daily_metrics WHERE date >= ?1 AND date <= ?2
              GROUP BY date ORDER BY date",
@@ -540,7 +936,7 @@ impl Storage {
     ) -> rusqlite::Result<Vec<(String, u64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT date,
-                    SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens)
+                    SUM(input_tokens + output_tokens + reasoning_output_tokens + cache_creation_tokens + cache_read_tokens)
              FROM daily_metrics WHERE project = ?1 AND date >= ?2 AND date <= ?3
              GROUP BY date ORDER BY date",
         )?;
@@ -553,6 +949,7 @@ impl Storage {
     }
 
     /// Count total rows in daily_metrics for a date.
+    #[allow(dead_code)]
     pub fn has_data_for_date(&self, date: &str) -> rusqlite::Result<bool> {
         let count: u64 = self.conn.query_row(
             "SELECT COUNT(*) FROM daily_metrics WHERE date = ?1",
@@ -742,7 +1139,7 @@ pub fn parse_date(s: &str) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{MessageRecord, MessageType};
+    use crate::types::{EnrichmentSnapshot, MessageRecord, MessageType};
     use chrono::Utc;
 
     fn test_cwd() -> String {
@@ -759,10 +1156,12 @@ mod tests {
             model: model.to_string(),
             input_tokens: input,
             output_tokens: output,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -790,10 +1189,12 @@ mod tests {
             model: model.to_string(),
             input_tokens: input,
             output_tokens: output,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -999,5 +1400,45 @@ mod tests {
 
         let state = storage.load_date("2026-03-01").unwrap().unwrap();
         assert_eq!(state.sessions["s1"].branch, "feature/new");
+    }
+
+    #[test]
+    fn test_persist_enrichment_snapshots() {
+        let storage = Storage::open_memory().unwrap();
+        let snapshot = EnrichmentSnapshot {
+            session_id: "s1".to_string(),
+            timestamp: "2026-03-01T12:30:00Z".parse().unwrap(),
+            cwd: test_cwd(),
+            source: "local_enricher".to_string(),
+            branch: Some("main".to_string()),
+            repo_files_changed: Some(3),
+            repo_additions: Some(12),
+            repo_deletions: Some(4),
+            repo_staged_files: Some(1),
+            repo_unstaged_files: Some(1),
+            repo_untracked_files: Some(1),
+            head_commit_short: Some("abc1234".to_string()),
+            upstream_name: Some("origin/main".to_string()),
+            upstream_ahead: Some(2),
+            upstream_behind: Some(1),
+            last_command: Some("cargo test".to_string()),
+            test_total: Some(6),
+            test_passed: Some(5),
+            test_failed: Some(1),
+        };
+
+        storage
+            .persist_enrichment_snapshots(&[snapshot.clone()])
+            .unwrap();
+
+        let state = storage.load_date("2026-03-01").unwrap().unwrap();
+        let loaded = state.enrichment_snapshots.get("s1").unwrap();
+        assert_eq!(loaded.branch.as_deref(), Some("main"));
+        assert_eq!(loaded.repo_files_changed, Some(3));
+        assert_eq!(loaded.repo_untracked_files, Some(1));
+        assert_eq!(loaded.head_commit_short.as_deref(), Some("abc1234"));
+        assert_eq!(loaded.last_command.as_deref(), Some("cargo test"));
+        assert_eq!(loaded.test_failed, Some(1));
+        assert_eq!(state.enrichment_history.get("s1").unwrap().len(), 1);
     }
 }

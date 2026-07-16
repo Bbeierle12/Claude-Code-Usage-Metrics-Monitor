@@ -140,18 +140,18 @@ impl SettingsModal {
             // ── Model Pricing ──
             ui.strong("Model Pricing ($/M tokens)");
             ui.add_space(2.0);
-            Self::pricing_grid(ui, "opus_pricing", &mut self.draft.opus_pricing, "Opus");
+            Self::pricing_grid(ui, "gpt5_pricing", &mut self.draft.gpt5_pricing, "GPT-5");
             Self::pricing_grid(
                 ui,
-                "sonnet_pricing",
-                &mut self.draft.sonnet_pricing,
-                "Sonnet",
+                "gpt5_mini_pricing",
+                &mut self.draft.gpt5_mini_pricing,
+                "GPT-5 mini",
             );
             Self::pricing_grid(
                 ui,
-                "haiku_pricing",
-                &mut self.draft.haiku_pricing,
-                "Haiku",
+                "gpt5_nano_pricing",
+                &mut self.draft.gpt5_nano_pricing,
+                "GPT-5 nano",
             );
             ui.add_space(8.0);
 
@@ -188,25 +188,25 @@ impl SettingsModal {
                     );
                     ui.end_row();
 
-                    ui.label("Opus limit:");
+                    ui.label("GPT-5 limit:");
                     ui.add(
-                        egui::DragValue::new(&mut self.draft.opus_output_limit)
+                        egui::DragValue::new(&mut self.draft.gpt5_output_limit)
                             .range(0..=100_000_000u64)
                             .speed(10000.0),
                     );
                     ui.end_row();
 
-                    ui.label("Sonnet limit:");
+                    ui.label("GPT-5 mini limit:");
                     ui.add(
-                        egui::DragValue::new(&mut self.draft.sonnet_output_limit)
+                        egui::DragValue::new(&mut self.draft.gpt5_mini_output_limit)
                             .range(0..=100_000_000u64)
                             .speed(10000.0),
                     );
                     ui.end_row();
 
-                    ui.label("Haiku limit:");
+                    ui.label("GPT-5 nano limit:");
                     ui.add(
-                        egui::DragValue::new(&mut self.draft.haiku_output_limit)
+                        egui::DragValue::new(&mut self.draft.gpt5_nano_output_limit)
                             .range(0..=100_000_000u64)
                             .speed(10000.0),
                     );
@@ -219,8 +219,8 @@ impl SettingsModal {
             ui.add_space(2.0);
             let home = dirs::home_dir().unwrap_or_default();
             ui.label(format!(
-                "Projects: {}",
-                home.join(crate::config::CLAUDE_PROJECTS_REL).display()
+                "Sessions: {}",
+                home.join(crate::config::CODEX_SESSIONS_REL).display()
             ));
             ui.label(format!(
                 "Database: {}",

@@ -1,8 +1,8 @@
 [package]
-name = "claude-usage-card"
+name = "codex-usage-monitor"
 version = "0.1.0"
 edition = "2021"
-description = "Desktop widget showing Claude Code usage metrics in real-time"
+description = "Desktop widget showing Codex/OpenAI usage metrics in real-time"
 
 [dependencies]
 eframe = "0.31.1"
@@ -14,3 +14,4 @@ dirs = "6.0.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify-rust = "4.12.0"
 tray-icon = "0.21"
+ureq = { version = "2.10.1", features = ["json"] }

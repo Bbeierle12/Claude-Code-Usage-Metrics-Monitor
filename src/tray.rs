@@ -56,8 +56,8 @@ pub fn spawn_tray() -> TrayState {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_title("Claude Usage")
-            .with_tooltip("Claude Code Usage Card")
+            .with_title("Codex Usage")
+            .with_tooltip("Codex Usage Monitor")
             .with_icon(icon)
             .build()
             .expect("Failed to build tray icon");

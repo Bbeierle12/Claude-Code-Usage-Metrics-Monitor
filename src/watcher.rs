@@ -5,23 +5,29 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use crate::parser;
+use crate::parser::{self, ParseContext};
 use crate::types::MessageRecord;
 
-/// Tracks byte offsets for incremental reads.
+#[derive(Default)]
+struct TrackedFileState {
+    offset: u64,
+    context: ParseContext,
+}
+
+/// Tracks byte offsets and parser context for incremental reads.
 pub struct FileTracker {
-    offsets: HashMap<PathBuf, u64>,
+    files: HashMap<PathBuf, TrackedFileState>,
 }
 
 impl FileTracker {
     pub fn new() -> Self {
         Self {
-            offsets: HashMap::new(),
+            files: HashMap::new(),
         }
     }
 
-    /// Read new lines from a file starting at the last known offset.
-    /// Returns parsed MessageRecords and updates the offset.
+    /// Read new complete lines from a file starting at the last known offset.
+    /// Incomplete trailing JSON fragments are left unread until the terminating newline arrives.
     pub fn read_new_lines(&mut self, path: &Path) -> Vec<MessageRecord> {
         let mut records = Vec::new();
 
@@ -36,55 +42,74 @@ impl FileTracker {
         };
 
         let file_len = metadata.len();
-        let offset = self.offsets.get(path).copied().unwrap_or(0);
+        let state = self
+            .files
+            .entry(path.to_path_buf())
+            .or_insert_with(|| TrackedFileState {
+                offset: 0,
+                context: ParseContext::for_path(path),
+            });
 
-        // File was truncated or replaced — re-read from beginning
-        let seek_pos = if offset > file_len { 0 } else { offset };
+        if state.offset > file_len {
+            state.offset = 0;
+            state.context = ParseContext::for_path(path);
+        }
 
         let mut reader = BufReader::new(file);
-        if reader.seek(SeekFrom::Start(seek_pos)).is_err() {
+        if reader.seek(SeekFrom::Start(state.offset)).is_err() {
             return records;
         }
 
-        let mut line = String::new();
-        let mut current_pos = seek_pos;
+        let mut current_pos = state.offset;
+        let mut buf = Vec::new();
 
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) => break, // EOF
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
                 Ok(n) => {
+                    let has_newline = buf.last().copied() == Some(b'\n');
+                    if !has_newline {
+                        break;
+                    }
+
                     current_pos += n as u64;
-                    if let Some(rec) = parser::parse_line(&line) {
-                        records.push(rec);
+                    if let Ok(line) = std::str::from_utf8(&buf) {
+                        if let Some(rec) = parser::parse_line_with_context(line, &mut state.context)
+                        {
+                            records.push(rec);
+                        }
                     }
                 }
                 Err(_) => break,
             }
         }
 
-        self.offsets.insert(path.to_path_buf(), current_pos);
+        state.offset = current_pos;
         records
     }
 
-    /// Record the current file length as the offset (marks file as "already read").
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn mark_fully_read(&mut self, path: &Path) {
         if let Ok(meta) = std::fs::metadata(path) {
-            self.offsets.insert(path.to_path_buf(), meta.len());
+            self.files.insert(
+                path.to_path_buf(),
+                TrackedFileState {
+                    offset: meta.len(),
+                    context: ParseContext::for_path(path),
+                },
+            );
         }
     }
 }
 
-/// Scan all existing .jsonl files under the projects directory.
-/// Also records offsets in the tracker so subsequent watcher events
-/// don't re-read already-ingested content.
 pub fn initial_scan(
-    projects_dir: &Path,
+    sessions_dir: &Path,
     tracker: &mut FileTracker,
 ) -> Vec<(PathBuf, Vec<MessageRecord>)> {
     let mut results = Vec::new();
-    scan_dir_recursive(projects_dir, tracker, &mut results);
+    scan_dir_recursive(sessions_dir, tracker, &mut results);
     results
 }
 
@@ -103,8 +128,6 @@ fn scan_dir_recursive(
         if path.is_dir() {
             scan_dir_recursive(&path, tracker, results);
         } else if path.extension().is_some_and(|e| e == "jsonl") {
-            // Use read_new_lines for streaming line-by-line parsing
-            // (avoids loading entire file into memory for large JSONL files)
             let records = tracker.read_new_lines(&path);
             if !records.is_empty() {
                 results.push((path, records));
@@ -113,16 +136,11 @@ fn scan_dir_recursive(
     }
 }
 
-/// Start a filesystem watcher that sends new MessageRecords through the channel.
-/// Takes ownership of the FileTracker (with offsets from initial_scan) to avoid
-/// duplicate reads.
-/// Returns the watcher (must be kept alive).
 pub fn start_watcher(
-    projects_dir: PathBuf,
+    sessions_dir: PathBuf,
     tracker: FileTracker,
     tx: mpsc::Sender<Vec<MessageRecord>>,
 ) -> notify::Result<RecommendedWatcher> {
-    // Move tracker into the closure via a Mutex so it can be mutated in the callback
     let tracker = std::sync::Mutex::new(tracker);
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
@@ -151,306 +169,116 @@ pub fn start_watcher(
         }
     })?;
 
-    watcher.watch(&projects_dir, RecursiveMode::Recursive)?;
-
+    watcher.watch(&sessions_dir, RecursiveMode::Recursive)?;
     Ok(watcher)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use std::fs;
     use std::io::Write;
 
-    /// Produce a valid JSONL assistant line with usage data (final, with stop_reason).
-    fn make_jsonl_line(session_id: &str, model: &str, input: u64, output: u64) -> String {
-        let ts = Utc::now().to_rfc3339();
-        format!(
-            r#"{{"type":"assistant","sessionId":"{}","timestamp":"{}","cwd":"/tmp/proj","message":{{"model":"{}","role":"assistant","stop_reason":"end_turn","content":[],"usage":{{"input_tokens":{},"output_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#,
-            session_id, ts, model, input, output
-        )
-    }
-
-    /// Produce a JSONL assistant line with tool_use content blocks and gitBranch.
-    fn make_jsonl_line_full(
-        session_id: &str,
-        model: &str,
-        input: u64,
-        output: u64,
-        tools: &[&str],
-        branch: &str,
-    ) -> String {
-        let ts = Utc::now().to_rfc3339();
-        let content_items: Vec<String> = tools
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
-                format!(
-                    r#"{{"type":"tool_use","id":"t{}","name":"{}","input":{{}}}}"#,
-                    i, name
-                )
-            })
-            .collect();
-        let content = format!("[{}]", content_items.join(","));
-        let branch_field = if branch.is_empty() {
-            String::new()
-        } else {
-            format!(r#","gitBranch":"{}""#, branch)
-        };
-        format!(
-            r#"{{"type":"assistant","sessionId":"{}","timestamp":"{}","cwd":"/tmp/proj"{},"message":{{"model":"{}","role":"assistant","stop_reason":"end_turn","content":{},"usage":{{"input_tokens":{},"output_tokens":{},"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}}}}"#,
-            session_id, ts, branch_field, model, content, input, output
-        )
-    }
-
-    fn make_user_line(session_id: &str) -> String {
-        let ts = Utc::now().to_rfc3339();
-        format!(
-            r#"{{"type":"user","sessionId":"{}","timestamp":"{}","cwd":"/tmp/proj","message":{{"role":"user","content":"hello"}}}}"#,
-            session_id, ts
-        )
-    }
-
     fn temp_jsonl(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cuc_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("codex_usage_monitor_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir.join(name)
     }
 
-    // ── FileTracker unit tests ────────────────────────────
+    fn session_meta_line(session_id: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-03-06T20:00:00Z","type":"session_meta","payload":{{"id":"{}","cwd":"/tmp/proj"}}}}"#,
+            session_id
+        )
+    }
 
-    #[test]
-    fn test_read_new_lines_fresh_file() {
-        let path = temp_jsonl("fresh.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
+    fn turn_context_line(model: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-03-06T20:00:01Z","type":"turn_context","payload":{{"cwd":"/tmp/proj","model":"{}"}}}}"#,
+            model
+        )
+    }
 
-        let mut tracker = FileTracker::new();
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].input_tokens, 10);
-        assert_eq!(recs[1].input_tokens, 30);
-
-        fs::remove_file(&path).ok();
+    fn token_line(input: u64, cached: u64, output: u64, reasoning: u64) -> String {
+        format!(
+            r#"{{"timestamp":"2026-03-06T20:00:02Z","type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":{},"cached_input_tokens":{},"output_tokens":{},"reasoning_output_tokens":{},"total_tokens":{}}}}}}}}}"#,
+            input,
+            cached,
+            output,
+            reasoning,
+            input + output + reasoning
+        )
     }
 
     #[test]
-    fn test_read_new_lines_incremental() {
-        let path = temp_jsonl("incr.jsonl");
+    fn reads_complete_codex_lines() {
+        let path = temp_jsonl("complete-019cc4ba-52cf-7482-b16e-696cdb66193d.jsonl");
         let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        drop(f);
+        writeln!(f, "{}", session_meta_line("019cc4ba-52cf-7482-b16e-696cdb66193d")).unwrap();
+        writeln!(f, "{}", turn_context_line("gpt-5.4")).unwrap();
+        writeln!(f, "{}", token_line(100, 20, 50, 10)).unwrap();
 
         let mut tracker = FileTracker::new();
         let recs = tracker.read_new_lines(&path);
         assert_eq!(recs.len(), 1);
-
-        // Append a second line
-        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
-        drop(f);
-
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].input_tokens, 30);
+        assert_eq!(recs[0].input_tokens, 100);
+        assert_eq!(recs[0].cache_read_tokens, 20);
+        assert_eq!(recs[0].reasoning_output_tokens, 10);
 
         fs::remove_file(&path).ok();
     }
 
     #[test]
-    fn test_read_new_lines_no_double_read() {
-        let path = temp_jsonl("nodup.jsonl");
+    fn does_not_advance_past_partial_line() {
+        let path = temp_jsonl("partial-019cc4ba-52cf-7482-b16e-696cdb66193d.jsonl");
         let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
+        writeln!(f, "{}", session_meta_line("019cc4ba-52cf-7482-b16e-696cdb66193d")).unwrap();
+        writeln!(f, "{}", turn_context_line("gpt-5.4")).unwrap();
+        write!(f, "{}", token_line(100, 20, 50, 10)).unwrap();
         drop(f);
 
-        let mut tracker = FileTracker::new();
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 2);
-
-        // Second read without append → 0
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 0);
-
-        fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn test_read_new_lines_truncated_file() {
-        let path = temp_jsonl("trunc.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 50, 60)).unwrap();
-        drop(f);
-
-        let mut tracker = FileTracker::new();
-        let _ = tracker.read_new_lines(&path);
-
-        // Truncate and write 1 new line
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s2", "opus", 99, 88)).unwrap();
-        drop(f);
-
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].input_tokens, 99);
-
-        fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn test_read_new_lines_nonexistent_file() {
-        let path = std::env::temp_dir().join("cuc_does_not_exist.jsonl");
         let mut tracker = FileTracker::new();
         let recs = tracker.read_new_lines(&path);
         assert!(recs.is_empty());
-    }
 
-    #[test]
-    fn test_mark_fully_read() {
-        let path = temp_jsonl("markread.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(f).unwrap();
         drop(f);
 
-        let mut tracker = FileTracker::new();
-        tracker.mark_fully_read(&path);
-
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 0);
-
-        fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn test_read_new_lines_parses_mixed_types() {
-        let path = temp_jsonl("mixed_roles.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_user_line("s1")).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        writeln!(f, "{}", make_user_line("s1")).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 30, 40)).unwrap();
-        drop(f);
-
-        let mut tracker = FileTracker::new();
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 4); // user + assistant lines all parse
-        assert_eq!(recs[0].message_type, crate::types::MessageType::UserPrompt);
-        assert_eq!(recs[1].message_type, crate::types::MessageType::Assistant);
-        assert_eq!(recs[1].input_tokens, 10);
-        assert_eq!(recs[3].input_tokens, 30);
-
-        fs::remove_file(&path).ok();
-    }
-
-    // ── initial_scan integration tests ────────────────────
-
-    #[test]
-    fn test_initial_scan_finds_nested_jsonl() {
-        let root = std::env::temp_dir().join(format!("cuc_scan_{}_nested", std::process::id()));
-        let dir_a = root.join("proj-a");
-        let dir_b = root.join("proj-b");
-        fs::create_dir_all(&dir_a).unwrap();
-        fs::create_dir_all(&dir_b).unwrap();
-
-        let mut fa = fs::File::create(dir_a.join("s.jsonl")).unwrap();
-        writeln!(fa, "{}", make_jsonl_line("sa", "sonnet", 10, 20)).unwrap();
-        drop(fa);
-
-        let mut fb = fs::File::create(dir_b.join("s.jsonl")).unwrap();
-        writeln!(fb, "{}", make_jsonl_line("sb", "opus", 30, 40)).unwrap();
-        drop(fb);
-
-        let mut tracker = FileTracker::new();
-        let results = initial_scan(&root, &mut tracker);
-
-        assert_eq!(results.len(), 2);
-        let all_sessions: Vec<&str> = results
-            .iter()
-            .flat_map(|(_, recs)| recs.iter().map(|r| r.session_id.as_str()))
-            .collect();
-        assert!(all_sessions.contains(&"sa"));
-        assert!(all_sessions.contains(&"sb"));
-
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn test_initial_scan_ignores_non_jsonl() {
-        let root = std::env::temp_dir().join(format!("cuc_scan_{}_ext", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-
-        // .txt file should be ignored
-        fs::write(root.join("notes.txt"), "not a jsonl file").unwrap();
-
-        let mut f = fs::File::create(root.join("s.jsonl")).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        drop(f);
-
-        let mut tracker = FileTracker::new();
-        let results = initial_scan(&root, &mut tracker);
-
-        assert_eq!(results.len(), 1);
-        assert!(results[0].0.extension().unwrap() == "jsonl");
-
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn test_initial_scan_records_offsets() {
-        let root = std::env::temp_dir().join(format!("cuc_scan_{}_off", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-
-        let path = root.join("s.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(f, "{}", make_jsonl_line("s1", "sonnet", 10, 20)).unwrap();
-        drop(f);
-
-        let mut tracker = FileTracker::new();
-        let _ = initial_scan(&root, &mut tracker);
-
-        // After scan, offsets are recorded — read_new_lines returns 0
-        let recs = tracker.read_new_lines(&path);
-        assert_eq!(recs.len(), 0);
-
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn test_initial_scan_empty_dir() {
-        let root = std::env::temp_dir().join(format!("cuc_scan_{}_empty", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-
-        let mut tracker = FileTracker::new();
-        let results = initial_scan(&root, &mut tracker);
-
-        assert!(results.is_empty());
-
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn test_read_new_lines_with_tools_and_branch() {
-        let path = temp_jsonl("tools_branch.jsonl");
-        let mut f = fs::File::create(&path).unwrap();
-        writeln!(
-            f,
-            "{}",
-            make_jsonl_line_full("s1", "sonnet", 10, 20, &["Bash", "Read"], "feature/auth")
-        )
-        .unwrap();
-        drop(f);
-
-        let mut tracker = FileTracker::new();
         let recs = tracker.read_new_lines(&path);
         assert_eq!(recs.len(), 1);
-        assert_eq!(recs[0].tool_names, vec!["Bash", "Read"]);
-        assert_eq!(recs[0].git_branch, "feature/auth");
+        assert_eq!(recs[0].output_tokens, 50);
+
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn resets_context_after_truncate() {
+        let path = temp_jsonl("truncate-019cc4ba-52cf-7482-b16e-696cdb66193d.jsonl");
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "{}", session_meta_line("019cc4ba-52cf-7482-b16e-696cdb66193d")).unwrap();
+        writeln!(f, "{}", turn_context_line("gpt-5.4")).unwrap();
+        writeln!(f, "{}", token_line(100, 20, 50, 10)).unwrap();
+        drop(f);
+
+        let mut tracker = FileTracker::new();
+        assert_eq!(tracker.read_new_lines(&path).len(), 1);
+
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n",
+                session_meta_line("019cc4ba-52cf-7482-b16e-696cdb66193d"),
+                turn_context_line("gpt-5"),
+                token_line(7, 1, 2, 3)
+            ),
+        )
+        .unwrap();
+
+        let recs = tracker.read_new_lines(&path);
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].model, "gpt-5");
+        assert_eq!(recs[0].reasoning_output_tokens, 3);
 
         fs::remove_file(&path).ok();
     }

@@ -5,8 +5,8 @@ use chrono::{Duration, Timelike, Utc};
 use crate::parser;
 use crate::settings::Settings;
 use crate::types::{
-    BashCategory, BranchMetrics, Burst, GitSubCommand, MessageRecord, MessageType,
-    MetricsState, PendingToolUse, ProjectMetrics, SessionMetrics, SessionPhase,
+    BashCategory, BranchMetrics, Burst, EnrichmentSnapshot, GitSubCommand, MessageRecord,
+    MessageType, MetricsState, PendingToolUse, ProjectMetrics, SessionMetrics, SessionPhase,
 };
 
 /// Classify a bash command into a category and optional git sub-command.
@@ -107,10 +107,10 @@ fn compute_tree_depth(parent_to_children: &std::collections::HashMap<String, Vec
 
 /// Detect session phase from tool usage patterns.
 fn detect_phase(tools: &[String]) -> SessionPhase {
-    let has_read = tools.iter().any(|t| t == "Read" || t == "Grep" || t == "Glob");
-    let has_write = tools.iter().any(|t| t == "Write" || t == "Edit");
-    let has_bash = tools.iter().any(|t| t == "Bash");
-    let has_agent = tools.iter().any(|t| t == "Agent");
+    let has_read = tools.iter().any(|t| is_search_tool(t));
+    let has_write = tools.iter().any(|t| is_write_tool(t));
+    let has_bash = tools.iter().any(|t| is_shell_tool(t));
+    let has_agent = tools.iter().any(|t| is_agent_tool(t));
 
     if has_write && has_bash {
         SessionPhase::Verify
@@ -125,7 +125,69 @@ fn detect_phase(tools: &[String]) -> SessionPhase {
     }
 }
 
+fn is_search_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "Grep" | "Glob" | "find" | "open" | "click" | "search_query" | "image_query"
+            | "view_image" | "web_search"
+    )
+}
+
+fn is_write_tool(tool: &str) -> bool {
+    matches!(tool, "Write" | "Edit" | "apply_patch")
+}
+
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "Bash" | "exec_command" | "write_stdin")
+}
+
+fn is_agent_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Agent" | "spawn_agent" | "send_input" | "wait" | "resume_agent" | "close_agent"
+            | "update_plan"
+    )
+}
+
 impl MetricsState {
+    pub fn ingest_enrichment_snapshots(&mut self, snapshots: &[EnrichmentSnapshot]) {
+        for snapshot in snapshots {
+            let entry = self
+                .enrichment_snapshots
+                .entry(snapshot.session_id.clone())
+                .or_insert_with(|| snapshot.clone());
+            if snapshot.timestamp >= entry.timestamp {
+                *entry = snapshot.clone();
+            }
+
+            let history = self
+                .enrichment_history
+                .entry(snapshot.session_id.clone())
+                .or_default();
+            if history
+                .last()
+                .is_none_or(|existing| existing.timestamp != snapshot.timestamp || existing.source != snapshot.source)
+            {
+                history.push(snapshot.clone());
+                if history.len() > 32 {
+                    history.remove(0);
+                }
+            }
+
+            let behavior = self
+                .session_behaviors
+                .entry(snapshot.session_id.clone())
+                .or_default();
+            behavior.last_repo_staged_files = snapshot.repo_staged_files.unwrap_or(0);
+            behavior.last_repo_unstaged_files = snapshot.repo_unstaged_files.unwrap_or(0);
+            behavior.last_repo_untracked_files = snapshot.repo_untracked_files.unwrap_or(0);
+            behavior.last_head_commit_short = snapshot.head_commit_short.clone();
+            behavior.last_upstream_name = snapshot.upstream_name.clone();
+            behavior.last_upstream_ahead = snapshot.upstream_ahead;
+            behavior.last_upstream_behind = snapshot.upstream_behind;
+        }
+    }
+
     /// Ingest a batch of new message records (assistant, user prompt, or tool result).
     /// Does NOT prune the burn window — call `prune_burn_window()` on the main thread.
     pub fn ingest(&mut self, records: &[MessageRecord], settings: &Settings) {
@@ -139,7 +201,11 @@ impl MetricsState {
             }
 
             self.dirty = true;
-            self.total_messages += 1;
+            if rec.counts_as_message {
+                self.total_messages += 1;
+            }
+
+            let prev_last_updated = self.last_updated;
 
             // Update last_updated
             match self.last_updated {
@@ -163,7 +229,7 @@ impl MetricsState {
             }
 
             // ── Idle gap bucketing (all record types) ──
-            if let Some(last_ts) = self.last_updated {
+            if let Some(last_ts) = prev_last_updated {
                 if last_ts < rec.timestamp {
                     let gap_secs = (rec.timestamp - last_ts).num_seconds();
                     if gap_secs > 0 {
@@ -213,6 +279,7 @@ impl MetricsState {
                     last_seen: rec.timestamp,
                     input_tokens: 0,
                     output_tokens: 0,
+                    reasoning_output_tokens: 0,
                     cache_creation_tokens: 0,
                     cache_read_tokens: 0,
                     message_count: 0,
@@ -240,7 +307,9 @@ impl MetricsState {
                 }
             }
 
-            session.message_count += 1;
+            if rec.counts_as_message {
+                session.message_count += 1;
+            }
             if rec.timestamp > session.last_seen {
                 session.last_seen = rec.timestamp;
             }
@@ -261,23 +330,27 @@ impl MetricsState {
                     name: project_name,
                     ..Default::default()
                 });
-            if session.message_count == 1 {
+            if rec.counts_as_message && session.message_count == 1 {
                 project.session_count += 1;
             }
 
             // Type-specific accumulation
             match rec.message_type {
                 MessageType::Assistant => {
-                    session.assistant_message_count += 1;
+                    if rec.counts_as_message {
+                        session.assistant_message_count += 1;
+                    }
 
                     // Token accounting (only assistant lines have usage data)
                     self.total_input += rec.input_tokens;
                     self.total_output += rec.output_tokens;
+                    self.total_reasoning_output += rec.reasoning_output_tokens;
                     self.total_cache_creation += rec.cache_creation_tokens;
                     self.total_cache_read += rec.cache_read_tokens;
 
                     session.input_tokens += rec.input_tokens;
                     session.output_tokens += rec.output_tokens;
+                    session.reasoning_output_tokens += rec.reasoning_output_tokens;
                     session.cache_creation_tokens += rec.cache_creation_tokens;
                     session.cache_read_tokens += rec.cache_read_tokens;
                     session.assistant_text_length += rec.text_length;
@@ -316,27 +389,31 @@ impl MetricsState {
                             });
                         branch.input_tokens += rec.input_tokens;
                         branch.output_tokens += rec.output_tokens;
+                        branch.reasoning_output_tokens += rec.reasoning_output_tokens;
                         branch.cache_creation_tokens += rec.cache_creation_tokens;
                         branch.cache_read_tokens += rec.cache_read_tokens;
-                        branch.message_count += 1;
+                        if rec.counts_as_message {
+                            branch.message_count += 1;
+                        }
                     }
 
-                    // Burn window (output tokens)
+                    // Burn window (output + reasoning output tokens)
                     self.burn_window
-                        .push_back((rec.timestamp, rec.output_tokens));
+                        .push_back((rec.timestamp, rec.output_tokens + rec.reasoning_output_tokens));
 
                     // Model usage window for plan limit tracking
-                    if rec.output_tokens > 0 {
+                    if rec.output_tokens > 0 || rec.reasoning_output_tokens > 0 {
                         self.model_usage_window.push_back((
                             rec.timestamp,
                             rec.model.clone(),
-                            rec.output_tokens,
+                            rec.output_tokens + rec.reasoning_output_tokens,
                         ));
                     }
 
                     // Per-project token accounting
                     project.input_tokens += rec.input_tokens;
                     project.output_tokens += rec.output_tokens;
+                    project.reasoning_output_tokens += rec.reasoning_output_tokens;
                     project.cache_creation_tokens += rec.cache_creation_tokens;
                     project.cache_read_tokens += rec.cache_read_tokens;
 
@@ -345,9 +422,12 @@ impl MetricsState {
                         self.models.entry(rec.model.clone()).or_default();
                     model_metrics.input_tokens += rec.input_tokens;
                     model_metrics.output_tokens += rec.output_tokens;
+                    model_metrics.reasoning_output_tokens += rec.reasoning_output_tokens;
                     model_metrics.cache_creation_tokens += rec.cache_creation_tokens;
                     model_metrics.cache_read_tokens += rec.cache_read_tokens;
-                    model_metrics.message_count += 1;
+                    if rec.counts_as_message {
+                        model_metrics.message_count += 1;
+                    }
 
                     // ── Behavioral analytics for assistant messages ──
                     let behavior = self
@@ -357,10 +437,11 @@ impl MetricsState {
 
                     // Tool categorization: search vs action
                     for tool_name in &rec.tool_names {
-                        match tool_name.as_str() {
-                            "Read" | "Grep" | "Glob" => behavior.search_ops += 1,
-                            "Write" | "Edit" | "Bash" => behavior.action_ops += 1,
-                            _ => {}
+                        if is_search_tool(tool_name) {
+                            behavior.search_ops += 1;
+                        }
+                        if is_write_tool(tool_name) || is_shell_tool(tool_name) {
+                            behavior.action_ops += 1;
                         }
                         behavior.current_turn_tools.push(tool_name.clone());
                     }
@@ -376,18 +457,18 @@ impl MetricsState {
                                 .entry(fp.clone())
                                 .or_default();
                             match tool.as_str() {
-                                "Read" => ft.read_count += 1,
+                                "Read" | "view_image" => ft.read_count += 1,
                                 "Write" => {
                                     ft.write_count += 1;
                                     behavior.recently_written_files.insert(fp.clone());
                                 }
-                                "Edit" => {
+                                "Edit" | "apply_patch" => {
                                     ft.edit_count += 1;
                                     if behavior.recently_written_files.contains(fp) {
                                         behavior.write_then_edit_count += 1;
                                     }
                                 }
-                                "Grep" | "Glob" => ft.grep_count += 1,
+                                "Grep" | "Glob" | "find" => ft.grep_count += 1,
                                 _ => {}
                             }
 
@@ -398,10 +479,10 @@ impl MetricsState {
                                 .entry(fp.clone())
                                 .or_default();
                             match tool.as_str() {
-                                "Read" => gft.read_count += 1,
+                                "Read" | "view_image" => gft.read_count += 1,
                                 "Write" => gft.write_count += 1,
-                                "Edit" => gft.edit_count += 1,
-                                "Grep" | "Glob" => gft.grep_count += 1,
+                                "Edit" | "apply_patch" => gft.edit_count += 1,
+                                "Grep" | "Glob" | "find" => gft.grep_count += 1,
                                 _ => {}
                             }
 
@@ -521,6 +602,7 @@ impl MetricsState {
                             &rec.model,
                             rec.input_tokens,
                             rec.output_tokens,
+                            rec.reasoning_output_tokens,
                             rec.cache_creation_tokens,
                             rec.cache_read_tokens,
                         );
@@ -541,7 +623,10 @@ impl MetricsState {
                     }
 
                     // Token waste detection (high input, low output)
-                    if self.cost_intel.last_assistant_input > 0 && rec.output_tokens < 100 && rec.input_tokens > 50000 {
+                    if self.cost_intel.last_assistant_input > 0
+                        && (rec.output_tokens + rec.reasoning_output_tokens) < 100
+                        && rec.input_tokens > 50000
+                    {
                         self.cost_intel.token_waste_events += 1;
                         self.cost_intel.token_waste_tokens += rec.input_tokens;
                     }
@@ -606,6 +691,42 @@ impl MetricsState {
                             .entry(rec.session_id.clone())
                             .or_default();
                         behavior.error_retry_count += 1;
+                    }
+
+                    if let Some(ref details) = rec.tool_output_details {
+                        let behavior = self
+                            .session_behaviors
+                            .entry(rec.session_id.clone())
+                            .or_default();
+
+                        if details.repo_files_changed > 0
+                            || details.repo_additions > 0
+                            || details.repo_deletions > 0
+                        {
+                            behavior.last_repo_files_changed = details.repo_files_changed;
+                            behavior.last_repo_additions = details.repo_additions;
+                            behavior.last_repo_deletions = details.repo_deletions;
+                            behavior.last_repo_staged_files = details.repo_staged_files;
+                            behavior.last_repo_unstaged_files = details.repo_unstaged_files;
+                            behavior.last_repo_untracked_files = details.repo_untracked_files;
+                            behavior.last_head_commit_short = details.head_commit_short.clone();
+                            behavior.last_upstream_name = details.upstream_name.clone();
+                            behavior.last_upstream_ahead = details.upstream_ahead;
+                            behavior.last_upstream_behind = details.upstream_behind;
+                        }
+
+                        if details.command.is_some()
+                            && (details.test_total.is_some()
+                                || details.test_failed.is_some()
+                                || details.test_passed.is_some())
+                        {
+                            behavior.test_runs += 1;
+                            behavior.last_test_total = details.test_total;
+                            behavior.last_test_passed = details.test_passed;
+                            behavior.last_test_failed = details.test_failed;
+                            behavior.last_test_command = details.command.clone();
+                            behavior.test_failures += details.test_failed.unwrap_or(0);
+                        }
                     }
 
                     // Correlate with pending tool_use for latency
@@ -688,6 +809,7 @@ impl MetricsState {
                 model_name,
                 m.input_tokens,
                 m.output_tokens,
+                m.reasoning_output_tokens,
                 m.cache_creation_tokens,
                 m.cache_read_tokens,
             );
@@ -789,10 +911,12 @@ mod tests {
             model: model.to_string(),
             input_tokens: input,
             output_tokens: output,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -884,10 +1008,12 @@ mod tests {
             model: "claude-sonnet-4-5".to_string(),
             input_tokens: 500,
             output_tokens: 500,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -928,10 +1054,12 @@ mod tests {
             model: "unknown".to_string(),
             input_tokens: 10,
             output_tokens: 20,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -953,10 +1081,12 @@ mod tests {
             model: "claude-sonnet-4-5".to_string(),
             input_tokens: 30,
             output_tokens: 40,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -986,10 +1116,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 10,
                 output_tokens: 10,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1007,10 +1139,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 20,
                 output_tokens: 20,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1028,10 +1162,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 30,
                 output_tokens: 30,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1067,10 +1203,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 100,
                 output_tokens: 100,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1088,10 +1226,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 1000,
                 output_tokens: 1000,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1126,10 +1266,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 10,
                 output_tokens: 10,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1148,10 +1290,12 @@ mod tests {
                 model: "sonnet".to_string(),
                 input_tokens: 10,
                 output_tokens: 10,
+                reasoning_output_tokens: 0,
                 cache_creation_tokens: 0,
                 cache_read_tokens: 0,
                 tool_names: vec![],
                 git_branch: String::new(),
+                counts_as_message: true,
                 message_type: MessageType::Assistant,
                 uuid: String::new(),
                 parent_uuid: String::new(),
@@ -1186,10 +1330,12 @@ mod tests {
             model: model.to_string(),
             input_tokens: input,
             output_tokens: output,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: tools.into_iter().map(String::from).collect(),
             git_branch: branch.to_string(),
+            counts_as_message: true,
             message_type: MessageType::Assistant,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -1333,10 +1479,12 @@ mod tests {
             model: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: true,
             message_type: MessageType::UserPrompt,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -1358,10 +1506,12 @@ mod tests {
             model: String::new(),
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: vec![],
             git_branch: String::new(),
+            counts_as_message: false,
             message_type: MessageType::ToolResult,
             uuid: String::new(),
             parent_uuid: String::new(),
@@ -1419,7 +1569,7 @@ mod tests {
         ], &Settings::default());
 
         let s = &state.sessions["s1"];
-        assert_eq!(s.message_count, 5);
+        assert_eq!(s.message_count, 3);
         assert_eq!(s.user_message_count, 1);
         assert_eq!(s.tool_result_count, 2);
         assert_eq!(s.tool_error_count, 1);
@@ -1428,7 +1578,7 @@ mod tests {
         assert_eq!(s.output_tokens, 300);
         assert_eq!(state.total_input, 150);
         assert_eq!(state.total_output, 300);
-        assert_eq!(state.total_messages, 5);
+        assert_eq!(state.total_messages, 3);
     }
 
     #[test]
@@ -1471,10 +1621,12 @@ mod tests {
             },
             input_tokens: if msg_type == MessageType::Assistant { 10 } else { 0 },
             output_tokens: if msg_type == MessageType::Assistant { 20 } else { 0 },
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             tool_names: tool_names.into_iter().map(String::from).collect(),
             git_branch: String::new(),
+            counts_as_message: msg_type != MessageType::ToolResult,
             message_type: msg_type,
             uuid: String::new(),
             parent_uuid: String::new(),

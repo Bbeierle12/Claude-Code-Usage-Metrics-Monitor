@@ -102,12 +102,12 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, detail: &mut SessionDetai
                         }
 
                         // Model
-                        let model_short = if s.model.contains("opus") {
-                            "Opus"
-                        } else if s.model.contains("sonnet") {
-                            "Sonnet"
-                        } else if s.model.contains("haiku") {
-                            "Haiku"
+                        let model_short = if s.model.contains("nano") {
+                            "GPT-5 nano"
+                        } else if s.model.contains("mini") {
+                            "GPT-5 mini"
+                        } else if s.model.contains("gpt-5") {
+                            "GPT-5"
                         } else {
                             &s.model
                         };
@@ -130,6 +130,7 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, detail: &mut SessionDetai
                             &s.model,
                             s.input_tokens,
                             s.output_tokens,
+                            s.reasoning_output_tokens,
                             s.cache_creation_tokens,
                             s.cache_read_tokens,
                         );

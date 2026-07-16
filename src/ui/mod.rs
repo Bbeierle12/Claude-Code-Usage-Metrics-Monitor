@@ -5,6 +5,7 @@ pub mod chains;
 pub mod conversation;
 pub mod cost;
 pub mod files;
+pub mod inspector;
 pub mod projects;
 pub mod sessions;
 pub mod settings_modal;
@@ -34,7 +35,7 @@ pub fn render(
 
     egui::CentralPanel::default().show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.heading("Claude Code Usage");
+            ui.heading("Codex Usage");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("date_range")
                     .selected_text(date_range.label())
@@ -117,6 +118,10 @@ pub fn render(
             .show(ui, |ui| {
                 match selected_tab {
                     AnalyticsTab::Overview => {
+                        inspector::render(ui, state, settings);
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
                         sessions::render(ui, state, session_detail, settings);
                         ui.add_space(8.0);
                         ui.separator();

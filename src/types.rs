@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// The type of JSONL line this record was parsed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {
-    /// `type: "assistant"` — has usage data, model, tool_use blocks
+    /// Assistant-visible event such as agent output, usage snapshots, or tool calls.
     Assistant,
-    /// `type: "user"` without `toolUseResult` — human prompt
+    /// Human prompt / user message.
     UserPrompt,
-    /// `type: "user"` with `toolUseResult` — tool execution result
+    /// Tool execution result / function call output.
     ToolResult,
 }
 
@@ -43,6 +43,20 @@ pub struct ToolOutputDetails {
     pub write_type: Option<String>,    // "create" or "update"
     pub patch_additions: u64,
     pub patch_deletions: u64,
+    pub command: Option<String>,
+    pub repo_files_changed: u64,
+    pub repo_additions: u64,
+    pub repo_deletions: u64,
+    pub repo_staged_files: u64,
+    pub repo_unstaged_files: u64,
+    pub repo_untracked_files: u64,
+    pub head_commit_short: Option<String>,
+    pub upstream_name: Option<String>,
+    pub upstream_ahead: Option<u64>,
+    pub upstream_behind: Option<u64>,
+    pub test_total: Option<u64>,
+    pub test_passed: Option<u64>,
+    pub test_failed: Option<u64>,
 }
 
 /// A parsed record from a JSONL line (assistant, user prompt, or tool result).
@@ -55,10 +69,14 @@ pub struct MessageRecord {
     pub model: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
+    /// For Codex/OpenAI logs this stores cached input tokens.
     pub cache_read_tokens: u64,
     pub tool_names: Vec<String>,
     pub git_branch: String,
+    /// Whether this record represents a user/assistant message rather than a pure usage/tool event.
+    pub counts_as_message: bool,
     // ── Phase 1 additions ──
     pub message_type: MessageType,
     pub uuid: String,
@@ -86,6 +104,7 @@ pub struct SessionMetrics {
     pub last_seen: DateTime<Utc>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub message_count: u64,
@@ -111,7 +130,11 @@ pub struct SessionMetrics {
 
 impl SessionMetrics {
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.reasoning_output_tokens
+            + self.cache_creation_tokens
+            + self.cache_read_tokens
     }
 
     pub fn duration_minutes(&self) -> i64 {
@@ -157,6 +180,7 @@ pub struct ProjectMetrics {
     pub name: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub session_count: u64,
@@ -164,7 +188,11 @@ pub struct ProjectMetrics {
 
 impl ProjectMetrics {
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.reasoning_output_tokens
+            + self.cache_creation_tokens
+            + self.cache_read_tokens
     }
 
     /// Cache efficiency: fraction of input served from cache. 0.0 if no input.
@@ -183,6 +211,7 @@ impl ProjectMetrics {
 pub struct ModelMetrics {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub message_count: u64,
@@ -194,6 +223,7 @@ pub struct BranchMetrics {
     pub name: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub message_count: u64,
@@ -201,7 +231,11 @@ pub struct BranchMetrics {
 
 impl BranchMetrics {
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_tokens + self.cache_read_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.reasoning_output_tokens
+            + self.cache_creation_tokens
+            + self.cache_read_tokens
     }
 }
 
@@ -344,6 +378,22 @@ pub struct SessionBehavior {
     pub subagent_count: u64,
     pub subagent_models: HashMap<String, u64>,
     pub error_retry_count: u64,
+    pub last_repo_files_changed: u64,
+    pub last_repo_additions: u64,
+    pub last_repo_deletions: u64,
+    pub last_repo_staged_files: u64,
+    pub last_repo_unstaged_files: u64,
+    pub last_repo_untracked_files: u64,
+    pub last_head_commit_short: Option<String>,
+    pub last_upstream_name: Option<String>,
+    pub last_upstream_ahead: Option<u64>,
+    pub last_upstream_behind: Option<u64>,
+    pub test_runs: u64,
+    pub test_failures: u64,
+    pub last_test_total: Option<u64>,
+    pub last_test_passed: Option<u64>,
+    pub last_test_failed: Option<u64>,
+    pub last_test_command: Option<String>,
 }
 
 impl SessionBehavior {
@@ -450,6 +500,55 @@ pub struct TodoIntelligence {
     pub total_edit_write_bash: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct EnrichmentSnapshot {
+    pub session_id: String,
+    pub timestamp: DateTime<Utc>,
+    pub cwd: String,
+    pub source: String,
+    pub branch: Option<String>,
+    pub repo_files_changed: Option<u64>,
+    pub repo_additions: Option<u64>,
+    pub repo_deletions: Option<u64>,
+    pub repo_staged_files: Option<u64>,
+    pub repo_unstaged_files: Option<u64>,
+    pub repo_untracked_files: Option<u64>,
+    pub head_commit_short: Option<String>,
+    pub upstream_name: Option<String>,
+    pub upstream_ahead: Option<u64>,
+    pub upstream_behind: Option<u64>,
+    pub last_command: Option<String>,
+    pub test_total: Option<u64>,
+    pub test_passed: Option<u64>,
+    pub test_failed: Option<u64>,
+}
+
+impl Default for EnrichmentSnapshot {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            timestamp: Utc::now(),
+            cwd: String::new(),
+            source: String::new(),
+            branch: None,
+            repo_files_changed: None,
+            repo_additions: None,
+            repo_deletions: None,
+            repo_staged_files: None,
+            repo_unstaged_files: None,
+            repo_untracked_files: None,
+            head_commit_short: None,
+            upstream_name: None,
+            upstream_ahead: None,
+            upstream_behind: None,
+            last_command: None,
+            test_total: None,
+            test_passed: None,
+            test_failed: None,
+        }
+    }
+}
+
 /// The full metrics state, updated by the aggregator.
 #[derive(Debug, Clone, Default)]
 pub struct MetricsState {
@@ -463,10 +562,13 @@ pub struct MetricsState {
     pub model_usage_window: VecDeque<(DateTime<Utc>, String, u64)>,
     pub total_input: u64,
     pub total_output: u64,
+    pub total_reasoning_output: u64,
     pub total_cache_creation: u64,
     pub total_cache_read: u64,
     pub total_messages: u64,
     pub last_updated: Option<DateTime<Utc>>,
+    pub enrichment_snapshots: HashMap<String, EnrichmentSnapshot>,
+    pub enrichment_history: HashMap<String, Vec<EnrichmentSnapshot>>,
     // ── Phase 2 additions ──
     /// Pending tool_use blocks waiting for matching tool_result. Keyed by tool_use_id.
     pub pending_tool_uses: HashMap<String, PendingToolUse>,
@@ -515,6 +617,7 @@ mod tests {
             last_seen: "2026-03-03T11:30:00Z".parse().unwrap(),
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             message_count: 0,
@@ -544,6 +647,7 @@ mod tests {
             last_seen: "2026-03-03T10:00:00Z".parse().unwrap(),
             input_tokens: 800,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 200,
             message_count: 1,
@@ -577,6 +681,7 @@ mod tests {
             last_seen: "2026-03-03T10:00:00Z".parse().unwrap(),
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             message_count: 5,
@@ -606,6 +711,7 @@ mod tests {
             last_seen: "2026-03-03T10:00:00Z".parse().unwrap(),
             input_tokens: 0,
             output_tokens: 0,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 0,
             message_count: 0,
@@ -632,6 +738,7 @@ mod tests {
             name: "proj".into(),
             input_tokens: 600,
             output_tokens: 100,
+            reasoning_output_tokens: 0,
             cache_creation_tokens: 0,
             cache_read_tokens: 400,
             session_count: 1,

@@ -40,11 +40,11 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, settings: &Settings) {
             ui.label(format_tokens(state.total_output));
         });
         cols[2].vertical_centered(|ui| {
-            ui.strong("Cache R/W");
+            ui.strong("Cached / Reason");
             ui.label(format!(
                 "{} / {}",
                 format_tokens(state.total_cache_read),
-                format_tokens(state.total_cache_creation)
+                format_tokens(state.total_reasoning_output)
             ));
         });
         cols[3].vertical_centered(|ui| {
@@ -61,9 +61,9 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, settings: &Settings) {
         let window_usage = state.model_window_usage(settings.usage_window_hours);
         // Collect models that have limits configured, in fixed order
         let bar_models: Vec<(&str, &str, u64, egui::Color32)> = vec![
-            ("opus", "Opus", settings.opus_output_limit, egui::Color32::from_rgb(180, 100, 255)),
-            ("sonnet", "Sonnet", settings.sonnet_output_limit, egui::Color32::from_rgb(100, 180, 255)),
-            ("haiku", "Haiku", settings.haiku_output_limit, egui::Color32::from_rgb(100, 220, 180)),
+            ("gpt-5", "GPT-5", settings.gpt5_output_limit, egui::Color32::from_rgb(180, 100, 255)),
+            ("mini", "Mini", settings.gpt5_mini_output_limit, egui::Color32::from_rgb(100, 180, 255)),
+            ("nano", "Nano", settings.gpt5_nano_output_limit, egui::Color32::from_rgb(100, 220, 180)),
         ];
 
         // Only show if there's any usage in the window
@@ -146,6 +146,7 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, settings: &Settings) {
                     name,
                     m.input_tokens,
                     m.output_tokens,
+                    m.reasoning_output_tokens,
                     m.cache_creation_tokens,
                     m.cache_read_tokens,
                 );
@@ -191,22 +192,17 @@ pub fn render(ui: &mut egui::Ui, state: &MetricsState, settings: &Settings) {
     }
 }
 
-/// Extract a short display name from a full model identifier.
-/// "claude-opus-4-6" → "opus-4-6", "claude-sonnet-4-5" → "sonnet-4-5"
 fn friendly_display_name(model: &str) -> String {
-    model
-        .strip_prefix("claude-")
-        .unwrap_or(model)
-        .to_string()
+    model.to_string()
 }
 
 fn model_color(name: &str) -> egui::Color32 {
-    if name.contains("opus") {
+    if name.contains("nano") {
+        egui::Color32::from_rgb(100, 220, 180)
+    } else if name.contains("mini") {
+        egui::Color32::from_rgb(100, 180, 255)
+    } else if name.contains("gpt-5") {
         egui::Color32::from_rgb(180, 100, 255)  // purple
-    } else if name.contains("sonnet") {
-        egui::Color32::from_rgb(100, 180, 255) // blue
-    } else if name.contains("haiku") {
-        egui::Color32::from_rgb(100, 220, 180)  // teal
     } else {
         egui::Color32::from_rgb(180, 180, 180)
     }

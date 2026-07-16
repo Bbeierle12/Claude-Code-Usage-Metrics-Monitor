@@ -1,7 +1,10 @@
 mod aggregator;
 mod alerts;
 mod config;
+mod enrichment;
+mod live_snapshot;
 mod parser;
+mod sidecar;
 mod settings;
 mod storage;
 mod tray;
@@ -13,30 +16,32 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
+use enrichment::Enricher;
 use settings::Settings;
 use types::MetricsState;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let backfill = args.iter().any(|a| a == "--backfill");
+    let collector_only = args.iter().any(|a| a == "--collector");
     let tray_mode = args.iter().any(|a| a == "--tray");
 
     let settings = Settings::load();
 
-    let projects_dir = match dirs::home_dir() {
-        Some(home) => home.join(config::CLAUDE_PROJECTS_REL),
+    let sessions_dir = match dirs::home_dir() {
+        Some(home) => home.join(config::CODEX_SESSIONS_REL),
         None => {
             eprintln!("Could not determine home directory");
             std::process::exit(1);
         }
     };
 
-    if !projects_dir.exists() {
+    if !sessions_dir.exists() {
         eprintln!(
-            "Claude projects directory not found: {}",
-            projects_dir.display()
+            "Codex sessions directory not found: {}",
+            sessions_dir.display()
         );
-        eprintln!("Make sure Claude Code has been used at least once.");
+        eprintln!("Make sure Codex has been used at least once.");
         std::process::exit(1);
     }
 
@@ -56,7 +61,12 @@ fn main() -> eframe::Result<()> {
     {
         println!("Backfilling database from JSONL files...");
         let mut bf_tracker = watcher::FileTracker::new();
-        let scan_results = watcher::initial_scan(&projects_dir, &mut bf_tracker);
+        let mut enricher = Enricher::new();
+        let mut scan_results = watcher::initial_scan(&sessions_dir, &mut bf_tracker);
+        let mut snapshot_accumulator = Vec::new();
+        for (_, records) in &mut scan_results {
+            snapshot_accumulator.extend(enricher.enrich_records(records));
+        }
         let db_lock = db.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_records = 0u64;
         // Collect all records for a single rebuild call per date group
@@ -89,6 +99,7 @@ fn main() -> eframe::Result<()> {
         } else {
             println!("Backfill complete: {} records", total_records);
         }
+        let _ = db_lock.persist_enrichment_snapshots(&snapshot_accumulator);
         if backfill {
             std::process::exit(0);
         }
@@ -96,15 +107,30 @@ fn main() -> eframe::Result<()> {
 
     // Shared state between watcher thread and UI
     let state = Arc::new(Mutex::new(MetricsState::default()));
+    let mut sidecar_publisher = sidecar::SidecarPublisher::from_env();
 
     // Always build today's live state from JSONL scan (authoritative source).
     // The DB backfill above handles historical data for sparklines.
     let mut tracker = watcher::FileTracker::new();
     {
-        let scan_results = watcher::initial_scan(&projects_dir, &mut tracker);
+        let mut enricher = Enricher::new();
+        let mut scan_results = watcher::initial_scan(&sessions_dir, &mut tracker);
+        let mut snapshots = Vec::new();
+        for (_, records) in &mut scan_results {
+            snapshots.extend(enricher.enrich_records(records));
+        }
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
         for (_path, records) in &scan_results {
             s.ingest(records, &settings);
+        }
+        s.ingest_enrichment_snapshots(&snapshots);
+        let snapshot = live_snapshot::build_snapshot(&s, &settings);
+        let _ = live_snapshot::write_snapshot(&snapshot);
+        if let Some(publisher) = sidecar_publisher.as_mut() {
+            for (_path, records) in &scan_results {
+                publisher.publish_records(records);
+            }
+            publisher.publish_snapshots(&snapshots);
         }
         println!(
             "Initial scan: {} sessions, {} messages, ${:.2} estimated",
@@ -118,30 +144,51 @@ fn main() -> eframe::Result<()> {
     let (tx, rx) = mpsc::channel();
 
     // Start filesystem watcher in background
-    let _watcher = watcher::start_watcher(projects_dir, tracker, tx)
+    let _watcher = watcher::start_watcher(sessions_dir, tracker, tx)
         .expect("Failed to start filesystem watcher");
 
     // Spawn a thread that drains the channel and updates shared state + DB
     let state_writer = Arc::clone(&state);
     let db_writer = Arc::clone(&db);
     let writer_settings = settings.clone();
+    let mut sidecar_writer = sidecar_publisher;
     std::thread::spawn(move || {
+        let mut enricher = Enricher::new();
         while let Ok(records) = rx.recv() {
+            let mut records = records;
+            let snapshots = enricher.enrich_records(&mut records);
+
             let mut s = state_writer.lock().unwrap_or_else(|e| e.into_inner());
             s.ingest(&records, &writer_settings);
+            s.ingest_enrichment_snapshots(&snapshots);
+            let snapshot = live_snapshot::build_snapshot(&s, &writer_settings);
+            let _ = live_snapshot::write_snapshot(&snapshot);
 
             // Write-through to SQLite
             if let Ok(db_lock) = db_writer.lock() {
                 let _ = db_lock.persist(&records);
+                let _ = db_lock.persist_enrichment_snapshots(&snapshots);
+            }
+
+            if let Some(publisher) = sidecar_writer.as_mut() {
+                publisher.publish_records(&records);
+                publisher.publish_snapshots(&snapshots);
             }
         }
     });
+
+    if collector_only {
+        println!("Collector mode active: ingesting Codex sessions without opening a window.");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
 
     // Launch egui window
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([settings.window_width, settings.window_height])
-            .with_title("Claude Code Usage"),
+            .with_title("Codex Usage Monitor"),
         ..Default::default()
     };
 
@@ -153,12 +200,12 @@ fn main() -> eframe::Result<()> {
         None
     };
 
-    let projects_dir_for_ui = dirs::home_dir()
+    let sessions_dir_for_ui = dirs::home_dir()
         .unwrap_or_default()
-        .join(config::CLAUDE_PROJECTS_REL);
+        .join(config::CODEX_SESSIONS_REL);
 
     eframe::run_native(
-        "Claude Code Usage Card",
+        "Codex Usage Monitor",
         options,
         Box::new(move |_cc| {
             Ok(Box::new(UsageApp {
@@ -168,7 +215,7 @@ fn main() -> eframe::Result<()> {
                 prev_date_range: DateRangeSelection::Today,
                 historical_data: None,
                 alert_state: alerts::AlertState::new(),
-                session_detail: ui::sessions::SessionDetailState::new(projects_dir_for_ui),
+                session_detail: ui::sessions::SessionDetailState::new(sessions_dir_for_ui),
                 tray_state,
                 settings,
                 settings_modal: None,

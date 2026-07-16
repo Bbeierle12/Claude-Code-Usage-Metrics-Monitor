@@ -1,441 +1,519 @@
 use crate::types::{MessageRecord, MessageType, SubagentSpawn, ToolInputDetails, ToolOutputDetails};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::path::Path;
 
-/// Try to parse a single JSONL line into a MessageRecord.
-/// Accepts `type: "assistant"` (with usage data), `type: "user"` (human prompt),
-/// and `type: "user"` with `toolUseResult` (tool result).
-/// Returns None for other types, malformed lines, or lines missing required fields.
-pub fn parse_line(line: &str) -> Option<MessageRecord> {
+#[derive(Debug, Clone, Default)]
+pub struct ParseContext {
+    pub session_id: String,
+    pub cwd: String,
+    pub model: String,
+}
+
+impl ParseContext {
+    pub fn for_path(path: &Path) -> Self {
+        Self {
+            session_id: derive_session_id_from_path(path).unwrap_or_default(),
+            cwd: String::new(),
+            model: String::new(),
+        }
+    }
+
+    fn session_id(&self) -> Option<&str> {
+        if self.session_id.is_empty() {
+            None
+        } else {
+            Some(&self.session_id)
+        }
+    }
+
+    fn cwd<'a>(&'a self, v: &'a Value) -> String {
+        v.get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| (!self.cwd.is_empty()).then(|| self.cwd.clone()))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+
+    fn model<'a>(&'a self, explicit: Option<&'a str>) -> String {
+        explicit
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| (!self.model.is_empty()).then(|| self.model.clone()))
+            .unwrap_or_else(|| "unknown".to_string())
+    }
+}
+
+pub fn parse_line_with_context(line: &str, ctx: &mut ParseContext) -> Option<MessageRecord> {
     let line = line.trim();
     if line.is_empty() {
         return None;
     }
 
     let v: Value = serde_json::from_str(line).ok()?;
-
     let line_type = v.get("type")?.as_str()?;
 
     match line_type {
-        "assistant" => parse_assistant(&v),
-        "user" => parse_user(&v),
+        "session_meta" => {
+            let payload = v.get("payload")?;
+            if let Some(id) = payload.get("id").and_then(Value::as_str) {
+                ctx.session_id = id.to_string();
+            }
+            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                ctx.cwd = cwd.to_string();
+            }
+            None
+        }
+        "turn_context" => {
+            let payload = v.get("payload")?;
+            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                ctx.cwd = cwd.to_string();
+            }
+            if let Some(model) = payload.get("model").and_then(Value::as_str) {
+                ctx.model = model.to_string();
+            }
+            None
+        }
+        "event_msg" => parse_event_msg(&v, ctx),
+        "response_item" => parse_response_item(&v, ctx),
+        "compacted" => None,
         _ => None,
     }
 }
 
-/// Parse an assistant line (has usage data, model, tool_use blocks, text blocks).
-fn parse_assistant(v: &Value) -> Option<MessageRecord> {
-    let session_id = v.get("sessionId")?.as_str()?.to_string();
-    let cwd = v
-        .get("cwd")
-        .and_then(|c| c.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+#[allow(dead_code)]
+pub fn parse_buffer(buf: &str) -> Vec<MessageRecord> {
+    let mut ctx = ParseContext::default();
+    buf.lines()
+        .filter_map(|line| parse_line_with_context(line, &mut ctx))
+        .collect()
+}
+
+fn parse_event_msg(v: &Value, ctx: &mut ParseContext) -> Option<MessageRecord> {
+    let payload = v.get("payload")?;
+    let event_type = payload.get("type")?.as_str()?;
     let timestamp: DateTime<Utc> = v.get("timestamp")?.as_str()?.parse().ok()?;
-    let git_branch = v
-        .get("gitBranch")
-        .and_then(|b| b.as_str())
-        .unwrap_or("")
-        .to_string();
-    let uuid = v
-        .get("uuid")
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
-    let parent_uuid = v
-        .get("parentUuid")
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
+    let session_id = ctx.session_id()?.to_string();
+    let cwd = ctx.cwd(payload);
 
-    let message = v.get("message")?;
-
-    // Claude Code logs each streaming content block (thinking, text, tool_use) as a
-    // separate assistant JSONL line. All lines from the same API turn carry identical
-    // cumulative usage snapshots. Only the final line has stop_reason != null and
-    // contains the correct accumulated totals. Skip intermediate streaming lines to
-    // avoid counting usage 3-7x.
-    let stop_reason = message.get("stop_reason");
-    match stop_reason {
-        Some(sr) if !sr.is_null() => {} // final line — process it
-        _ => return None,               // streaming intermediate or missing — skip
-    }
-
-    let model = message
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-
-    let content = message.get("content").and_then(|c| c.as_array());
-
-    // Extract tool names, tool_use IDs, and text stats
-    let mut tool_names = Vec::new();
-    let mut tool_use_ids = Vec::new();
-    let mut text_length: u64 = 0;
-    let mut text_word_count: u64 = 0;
-
-    let mut tool_input_details = ToolInputDetails::default();
-    let mut has_tool_inputs = false;
-
-    if let Some(arr) = content {
-        for item in arr {
-            match item.get("type").and_then(|t| t.as_str()) {
-                Some("tool_use") => {
-                    if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                        tool_names.push(name.to_string());
-                        if let Some(input) = item.get("input") {
-                            extract_tool_input(name, input, &mut tool_input_details);
-                            has_tool_inputs = true;
-                        }
-                    }
-                    if let Some(id) = item.get("id").and_then(|i| i.as_str()) {
-                        tool_use_ids.push(id.to_string());
-                    }
-                }
-                Some("text") => {
-                    if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
-                        text_length += txt.len() as u64;
-                        text_word_count += txt.split_whitespace().count() as u64;
-                    }
-                }
-                _ => {}
-            }
+    match event_type {
+        "user_message" => {
+            let message = payload.get("message")?;
+            let (text_length, text_word_count) = extract_text_stats(message);
+            Some(MessageRecord {
+                session_id,
+                timestamp,
+                cwd,
+                model: ctx.model(None),
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                tool_names: Vec::new(),
+                git_branch: String::new(),
+                counts_as_message: true,
+                message_type: MessageType::UserPrompt,
+                uuid: payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                parent_uuid: String::new(),
+                text_length,
+                text_word_count,
+                tool_use_ids: Vec::new(),
+                is_tool_error: None,
+                tool_input_details: None,
+                tool_output_details: None,
+            })
         }
+        "agent_message" => {
+            let message = payload.get("message")?;
+            let (text_length, text_word_count) = extract_text_stats(message);
+            Some(MessageRecord {
+                session_id,
+                timestamp,
+                cwd,
+                model: ctx.model(None),
+                input_tokens: 0,
+                output_tokens: 0,
+                reasoning_output_tokens: 0,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                tool_names: Vec::new(),
+                git_branch: String::new(),
+                counts_as_message: true,
+                message_type: MessageType::Assistant,
+                uuid: payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                parent_uuid: String::new(),
+                text_length,
+                text_word_count,
+                tool_use_ids: Vec::new(),
+                is_tool_error: None,
+                tool_input_details: None,
+                tool_output_details: None,
+            })
+        }
+        "token_count" => {
+            let info = payload.get("info")?;
+            let usage = info
+                .get("last_token_usage")
+                .or_else(|| info.get("total_token_usage"))?;
+
+            Some(MessageRecord {
+                session_id,
+                timestamp,
+                cwd,
+                model: ctx.model(
+                    info.get("model")
+                        .and_then(Value::as_str)
+                        .or_else(|| payload.get("model").and_then(Value::as_str)),
+                ),
+                input_tokens: usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                output_tokens: usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                reasoning_output_tokens: usage
+                    .get("reasoning_output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cache_creation_tokens: 0,
+                cache_read_tokens: usage
+                    .get("cached_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                tool_names: Vec::new(),
+                git_branch: String::new(),
+                counts_as_message: false,
+                message_type: MessageType::Assistant,
+                uuid: payload
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                parent_uuid: String::new(),
+                text_length: 0,
+                text_word_count: 0,
+                tool_use_ids: Vec::new(),
+                is_tool_error: None,
+                tool_input_details: None,
+                tool_output_details: None,
+            })
+        }
+        _ => None,
     }
+}
 
-    let usage = message.get("usage")?;
+fn parse_response_item(v: &Value, ctx: &mut ParseContext) -> Option<MessageRecord> {
+    let payload = v.get("payload")?;
+    let response_type = payload.get("type")?.as_str()?;
+    let timestamp: DateTime<Utc> = v.get("timestamp")?.as_str()?.parse().ok()?;
+    let session_id = ctx.session_id()?.to_string();
+    let cwd = ctx.cwd(payload);
 
-    let input_tokens = usage
-        .get("input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_creation_tokens = usage
-        .get("cache_creation_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_read_tokens = usage
-        .get("cache_read_input_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    match response_type {
+        "function_call" => parse_tool_call(
+            payload,
+            ctx,
+            session_id,
+            cwd,
+            timestamp,
+            payload.get("arguments").cloned(),
+        ),
+        "custom_tool_call" => parse_tool_call(
+            payload,
+            ctx,
+            session_id,
+            cwd,
+            timestamp,
+            payload.get("input").cloned(),
+        ),
+        "web_search_call" => parse_web_search_call(payload, ctx, session_id, cwd, timestamp),
+        "function_call_output" | "custom_tool_call_output" => {
+            parse_tool_result(payload, ctx, session_id, cwd, timestamp)
+        }
+        "message" | "reasoning" => None,
+        _ => None,
+    }
+}
+
+fn parse_tool_call(
+    payload: &Value,
+    ctx: &ParseContext,
+    session_id: String,
+    cwd: String,
+    timestamp: DateTime<Utc>,
+    raw_input: Option<Value>,
+) -> Option<MessageRecord> {
+    let tool_name = payload.get("name")?.as_str()?.to_string();
+    let call_id = payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let parsed_input = parse_tool_input_value(&tool_name, raw_input.as_ref());
 
     Some(MessageRecord {
         session_id,
         timestamp,
         cwd,
-        model,
-        input_tokens,
-        output_tokens,
-        cache_creation_tokens,
-        cache_read_tokens,
-        tool_names,
-        git_branch,
+        model: ctx.model(None),
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        tool_names: vec![tool_name],
+        git_branch: String::new(),
+        counts_as_message: false,
         message_type: MessageType::Assistant,
-        uuid,
-        parent_uuid,
-        text_length,
-        text_word_count,
-        tool_use_ids,
+        uuid: call_id.clone(),
+        parent_uuid: String::new(),
+        text_length: 0,
+        text_word_count: 0,
+        tool_use_ids: (!call_id.is_empty()).then_some(call_id).into_iter().collect(),
         is_tool_error: None,
-        tool_input_details: if has_tool_inputs { Some(tool_input_details) } else { None },
+        tool_input_details: parsed_input,
         tool_output_details: None,
     })
 }
 
-/// Extract structured data from a tool_use input object.
+fn parse_web_search_call(
+    payload: &Value,
+    ctx: &ParseContext,
+    session_id: String,
+    cwd: String,
+    timestamp: DateTime<Utc>,
+) -> Option<MessageRecord> {
+    let call_id = payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let mut details = ToolInputDetails::default();
+    if let Some(query) = payload.get("query").and_then(Value::as_str) {
+        details.web_queries.push(query.to_string());
+    }
+
+    Some(MessageRecord {
+        session_id,
+        timestamp,
+        cwd,
+        model: ctx.model(None),
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        tool_names: vec!["web_search".to_string()],
+        git_branch: String::new(),
+        counts_as_message: false,
+        message_type: MessageType::Assistant,
+        uuid: call_id.clone(),
+        parent_uuid: String::new(),
+        text_length: 0,
+        text_word_count: 0,
+        tool_use_ids: (!call_id.is_empty()).then_some(call_id).into_iter().collect(),
+        is_tool_error: None,
+        tool_input_details: Some(details),
+        tool_output_details: None,
+    })
+}
+
+fn parse_tool_result(
+    payload: &Value,
+    ctx: &ParseContext,
+    session_id: String,
+    cwd: String,
+    timestamp: DateTime<Utc>,
+) -> Option<MessageRecord> {
+    let call_id = payload
+        .get("call_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let output = payload.get("output")?;
+    let output_details = extract_tool_output(output);
+    let output_text = serde_json::to_string(output).unwrap_or_default();
+
+    Some(MessageRecord {
+        session_id,
+        timestamp,
+        cwd,
+        model: ctx.model(None),
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        tool_names: Vec::new(),
+        git_branch: String::new(),
+        counts_as_message: false,
+        message_type: MessageType::ToolResult,
+        uuid: call_id.clone(),
+        parent_uuid: String::new(),
+        text_length: output_text.len() as u64,
+        text_word_count: output_text.split_whitespace().count() as u64,
+        tool_use_ids: (!call_id.is_empty()).then_some(call_id).into_iter().collect(),
+        is_tool_error: output_details
+            .as_ref()
+            .and_then(|details| details.bash_return_code)
+            .map(|code| code != 0),
+        tool_input_details: None,
+        tool_output_details: output_details,
+    })
+}
+
+fn parse_tool_input_value(tool_name: &str, raw_input: Option<&Value>) -> Option<ToolInputDetails> {
+    let raw_input = raw_input?;
+    let input_value = normalize_tool_input(raw_input);
+    let input_value = input_value.as_ref()?;
+
+    let mut details = ToolInputDetails::default();
+    extract_tool_input(tool_name, input_value, &mut details);
+    has_tool_input_details(&details).then_some(details)
+}
+
+fn normalize_tool_input(raw_input: &Value) -> Option<Value> {
+    if raw_input.is_object() || raw_input.is_array() {
+        return Some(raw_input.clone());
+    }
+
+    let text = raw_input.as_str()?;
+    serde_json::from_str(text)
+        .ok()
+        .or_else(|| Some(Value::String(text.to_string())))
+}
+
+fn has_tool_input_details(details: &ToolInputDetails) -> bool {
+    !details.bash_commands.is_empty()
+        || !details.file_paths.is_empty()
+        || !details.edit_sizes.is_empty()
+        || !details.search_patterns.is_empty()
+        || !details.urls.is_empty()
+        || !details.web_queries.is_empty()
+        || !details.subagent_spawns.is_empty()
+        || !details.todo_snapshots.is_empty()
+}
+
 fn extract_tool_input(tool_name: &str, input: &Value, details: &mut ToolInputDetails) {
     match tool_name {
-        "Bash" => {
-            if let Some(cmd) = input.get("command").and_then(|c| c.as_str()) {
+        "exec_command" | "write_stdin" => {
+            if let Some(cmd) = input.get("cmd").and_then(Value::as_str) {
                 details.bash_commands.push(cmd.to_string());
             }
         }
-        "Read" => {
-            if let Some(fp) = input.get("file_path").and_then(|p| p.as_str()) {
-                details.file_paths.push((fp.to_string(), "Read".to_string()));
+        "apply_patch" => {
+            if let Some(patch) = input.as_str() {
+                for line in patch.lines() {
+                    let prefix = ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "];
+                    for p in prefix {
+                        if let Some(path) = line.strip_prefix(p) {
+                            details.file_paths.push((path.to_string(), "apply_patch".to_string()));
+                        }
+                    }
+                }
             }
         }
-        "Write" => {
-            if let Some(fp) = input.get("file_path").and_then(|p| p.as_str()) {
-                details.file_paths.push((fp.to_string(), "Write".to_string()));
-            }
-        }
-        "Edit" => {
-            if let Some(fp) = input.get("file_path").and_then(|p| p.as_str()) {
-                details.file_paths.push((fp.to_string(), "Edit".to_string()));
-            }
-            let old_len = input
-                .get("old_string")
-                .and_then(|s| s.as_str())
-                .map(|s| s.len() as u64)
-                .unwrap_or(0);
-            let new_len = input
-                .get("new_string")
-                .and_then(|s| s.as_str())
-                .map(|s| s.len() as u64)
-                .unwrap_or(0);
-            if old_len > 0 || new_len > 0 {
-                details.edit_sizes.push((old_len, new_len));
-            }
-        }
-        "Grep" => {
-            if let Some(pat) = input.get("pattern").and_then(|p| p.as_str()) {
-                details.search_patterns.push(pat.to_string());
-            }
-            if let Some(fp) = input.get("path").and_then(|p| p.as_str()) {
-                details.file_paths.push((fp.to_string(), "Grep".to_string()));
-            }
-        }
-        "Glob" => {
-            if let Some(pat) = input.get("pattern").and_then(|p| p.as_str()) {
-                details.search_patterns.push(pat.to_string());
-            }
-            if let Some(fp) = input.get("path").and_then(|p| p.as_str()) {
-                details.file_paths.push((fp.to_string(), "Glob".to_string()));
-            }
-        }
-        "WebFetch" => {
-            if let Some(url) = input.get("url").and_then(|u| u.as_str()) {
-                details.urls.push(url.to_string());
-            }
-        }
-        "WebSearch" => {
-            if let Some(q) = input.get("query").and_then(|q| q.as_str()) {
-                details.web_queries.push(q.to_string());
-            }
-        }
-        "Agent" => {
-            let subagent_type = input
-                .get("subagent_type")
-                .and_then(|s| s.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let description = input
-                .get("description")
-                .and_then(|d| d.as_str())
-                .unwrap_or("")
-                .to_string();
-            let model = input
-                .get("model")
-                .and_then(|m| m.as_str())
-                .map(String::from);
-            details.subagent_spawns.push(SubagentSpawn {
-                subagent_type,
-                description,
-                model,
-            });
-        }
-        "TodoWrite" => {
+        "update_plan" => {
             if let Ok(json) = serde_json::to_string(input) {
                 details.todo_snapshots.push(json);
             }
         }
-        _ => {}
-    }
-}
-
-/// Parse a user line — either a human prompt or a tool result.
-fn parse_user(v: &Value) -> Option<MessageRecord> {
-    let session_id = v.get("sessionId")?.as_str()?.to_string();
-    let cwd = v
-        .get("cwd")
-        .and_then(|c| c.as_str())
-        .unwrap_or("unknown")
-        .to_string();
-    let timestamp: DateTime<Utc> = v.get("timestamp")?.as_str()?.parse().ok()?;
-    let git_branch = v
-        .get("gitBranch")
-        .and_then(|b| b.as_str())
-        .unwrap_or("")
-        .to_string();
-    let uuid = v
-        .get("uuid")
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
-    let parent_uuid = v
-        .get("parentUuid")
-        .and_then(|u| u.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    let has_tool_result = v.get("toolUseResult").is_some();
-
-    if has_tool_result {
-        parse_tool_result(v, session_id, cwd, timestamp, git_branch, uuid, parent_uuid)
-    } else {
-        parse_user_prompt(v, session_id, cwd, timestamp, git_branch, uuid, parent_uuid)
-    }
-}
-
-/// Parse a human prompt: `type: "user"` without `toolUseResult`.
-fn parse_user_prompt(
-    v: &Value,
-    session_id: String,
-    cwd: String,
-    timestamp: DateTime<Utc>,
-    git_branch: String,
-    uuid: String,
-    parent_uuid: String,
-) -> Option<MessageRecord> {
-    let message = v.get("message")?;
-    let content = message.get("content")?;
-
-    let (text_length, text_word_count) = extract_text_stats(content);
-
-    Some(MessageRecord {
-        session_id,
-        timestamp,
-        cwd,
-        model: String::new(),
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_creation_tokens: 0,
-        cache_read_tokens: 0,
-        tool_names: Vec::new(),
-        git_branch,
-        message_type: MessageType::UserPrompt,
-        uuid,
-        parent_uuid,
-        text_length,
-        text_word_count,
-        tool_use_ids: Vec::new(),
-        is_tool_error: None,
-        tool_input_details: None,
-        tool_output_details: None,
-    })
-}
-
-/// Parse a tool result: `type: "user"` with `toolUseResult`.
-fn parse_tool_result(
-    v: &Value,
-    session_id: String,
-    cwd: String,
-    timestamp: DateTime<Utc>,
-    git_branch: String,
-    uuid: String,
-    parent_uuid: String,
-) -> Option<MessageRecord> {
-    let message = v.get("message")?;
-    let content = message.get("content")?;
-
-    let mut tool_use_ids = Vec::new();
-    let mut is_error = false;
-    let mut text_length: u64 = 0;
-    let mut text_word_count: u64 = 0;
-
-    if let Some(arr) = content.as_array() {
-        for item in arr {
-            if item.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-                if let Some(id) = item.get("tool_use_id").and_then(|i| i.as_str()) {
-                    tool_use_ids.push(id.to_string());
-                }
-                // is_error can be true, false, or null
-                if item.get("is_error").and_then(|e| e.as_bool()) == Some(true) {
-                    is_error = true;
-                }
-                // Content stats: can be a string or a list of text blocks
-                if let Some(c) = item.get("content") {
-                    let (chars, words) = extract_text_stats(c);
-                    text_length += chars;
-                    text_word_count += words;
-                }
+        "spawn_agent" => {
+            let subagent_type = input
+                .get("agent_type")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_string();
+            let description = input
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            details.subagent_spawns.push(SubagentSpawn {
+                subagent_type,
+                description,
+                model: None,
+            });
+        }
+        "open" | "click" | "find" => {
+            if let Some(ref_id) = input.get("ref_id").and_then(Value::as_str) {
+                details.urls.push(ref_id.to_string());
+            }
+        }
+        "search_query" | "image_query" => {
+            if let Some(q) = input.get("q").and_then(Value::as_str) {
+                details.web_queries.push(q.to_string());
+            }
+        }
+        "view_image" => {
+            if let Some(path) = input.get("path").and_then(Value::as_str) {
+                details.file_paths.push((path.to_string(), "view_image".to_string()));
+            }
+        }
+        _ => {
+            if let Some(path) = input.get("path").and_then(Value::as_str) {
+                details.file_paths.push((path.to_string(), tool_name.to_string()));
             }
         }
     }
-
-    // Extract tool output details from toolUseResult
-    let tool_output_details = extract_tool_output(v.get("toolUseResult"));
-
-    Some(MessageRecord {
-        session_id,
-        timestamp,
-        cwd,
-        model: String::new(),
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_creation_tokens: 0,
-        cache_read_tokens: 0,
-        tool_names: Vec::new(),
-        git_branch,
-        message_type: MessageType::ToolResult,
-        uuid,
-        parent_uuid,
-        text_length,
-        text_word_count,
-        tool_use_ids,
-        is_tool_error: Some(is_error),
-        tool_input_details: None,
-        tool_output_details,
-    })
 }
 
-/// Extract structured data from a toolUseResult output object.
-fn extract_tool_output(tool_use_result: Option<&Value>) -> Option<ToolOutputDetails> {
-    let result = tool_use_result?;
+fn extract_tool_output(output: &Value) -> Option<ToolOutputDetails> {
     let mut details = ToolOutputDetails::default();
     let mut has_data = false;
 
-    if let Some(stdout) = result.get("stdout").and_then(|s| s.as_str()) {
-        if !stdout.is_empty() {
-            let truncated = if stdout.len() > 500 {
-                let mut end = 500;
-                while end > 0 && !stdout.is_char_boundary(end) {
-                    end -= 1;
-                }
-                &stdout[..end]
-            } else {
-                stdout
-            };
+    if let Some(text) = output.as_str() {
+        let truncated = truncate_to_char_boundary(text, 500);
+        if !truncated.is_empty() {
             details.bash_stdout = Some(truncated.to_string());
             has_data = true;
         }
     }
 
-    if let Some(rc) = result.get("returnCode").and_then(|r| r.as_i64()) {
-        details.bash_return_code = Some(rc as i32);
-        has_data = true;
-    }
-
-    if let Some(t) = result.get("type").and_then(|t| t.as_str()) {
-        details.write_type = Some(t.to_string());
-        has_data = true;
-    }
-
-    // Count patch additions/deletions from structuredPatch
-    if let Some(patch) = result.get("structuredPatch") {
-        if let Some(hunks) = patch.get("hunks").and_then(|h| h.as_array()) {
-            for hunk in hunks {
-                if let Some(lines) = hunk.get("lines").and_then(|l| l.as_array()) {
-                    for line in lines {
-                        if let Some(s) = line.as_str() {
-                            if s.starts_with('+') {
-                                details.patch_additions += 1;
-                            } else if s.starts_with('-') {
-                                details.patch_deletions += 1;
-                            }
-                        }
-                    }
-                }
+    if let Some(obj) = output.as_object() {
+        if let Some(stdout) = obj.get("stdout").and_then(Value::as_str) {
+            let truncated = truncate_to_char_boundary(stdout, 500);
+            if !truncated.is_empty() {
+                details.bash_stdout = Some(truncated.to_string());
+                has_data = true;
             }
+        }
+        if let Some(exit_code) = obj.get("exit_code").and_then(Value::as_i64) {
+            details.bash_return_code = Some(exit_code as i32);
+            has_data = true;
+        }
+        if let Some(return_code) = obj.get("returnCode").and_then(Value::as_i64) {
+            details.bash_return_code = Some(return_code as i32);
+            has_data = true;
+        }
+        if let Some(status) = obj.get("status").and_then(Value::as_str) {
+            details.write_type = Some(status.to_string());
             has_data = true;
         }
     }
 
-    if has_data {
-        Some(details)
-    } else {
-        None
-    }
+    has_data.then_some(details)
 }
 
-/// Extract total text character length and word count from content.
-/// Content can be a string or an array of `{type: "text", text: "..."}` blocks.
-/// Returns (char_count, word_count).
+fn truncate_to_char_boundary(s: &str, max_len: usize) -> &str {
+    if s.len() <= max_len {
+        return s;
+    }
+
+    let mut end = max_len;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn extract_text_stats(content: &Value) -> (u64, u64) {
     if let Some(s) = content.as_str() {
         return (s.len() as u64, s.split_whitespace().count() as u64);
@@ -444,8 +522,8 @@ fn extract_text_stats(content: &Value) -> (u64, u64) {
         let mut chars: u64 = 0;
         let mut words: u64 = 0;
         for item in arr {
-            if item.get("type").and_then(|t| t.as_str()) == Some("text") {
-                if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
+            if item.get("type").and_then(Value::as_str) == Some("text") {
+                if let Some(txt) = item.get("text").and_then(Value::as_str) {
                     chars += txt.len() as u64;
                     words += txt.split_whitespace().count() as u64;
                 }
@@ -456,9 +534,16 @@ fn extract_text_stats(content: &Value) -> (u64, u64) {
     (0, 0)
 }
 
-/// Parse all lines from a buffer, returning only valid MessageRecords.
-pub fn parse_buffer(buf: &str) -> Vec<MessageRecord> {
-    buf.lines().filter_map(parse_line).collect()
+pub fn derive_session_id_from_path(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if stem.len() < 36 {
+        return None;
+    }
+    let candidate = &stem[stem.len() - 36..];
+    candidate
+        .chars()
+        .all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+        .then(|| candidate.to_string())
 }
 
 /// Cached home directory path to avoid repeated OS calls.
@@ -473,8 +558,6 @@ fn cached_home_dir() -> &'static str {
 }
 
 /// Extract a short project name from a cwd path.
-/// "/home/bbeierle12/Agent-Shell" -> "Agent-Shell"
-/// "/home/bbeierle12" -> "~"
 pub fn short_project_name(cwd: &str) -> String {
     let home = cached_home_dir();
 
@@ -491,388 +574,119 @@ pub fn short_project_name(cwd: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sample_path() -> PathBuf {
+        PathBuf::from(
+            "/tmp/rollout-2026-03-06T11-57-51-019cc4ba-52cf-7482-b16e-696cdb66193d.jsonl",
+        )
+    }
 
     #[test]
-    fn test_short_project_name() {
+    fn derives_session_id_from_path() {
+        let session_id = derive_session_id_from_path(&sample_path()).unwrap();
+        assert_eq!(session_id, "019cc4ba-52cf-7482-b16e-696cdb66193d");
+    }
+
+    #[test]
+    fn parses_session_meta_then_event_messages() {
+        let mut ctx = ParseContext::for_path(&sample_path());
+
+        assert!(parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T19:57:51Z","type":"session_meta","payload":{"id":"019cc4ba-52cf-7482-b16e-696cdb66193d","cwd":"/home/bbeierle12/project","model_provider":"openai"}}"#,
+            &mut ctx,
+        )
+        .is_none());
+
+        assert!(parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T19:57:52Z","type":"turn_context","payload":{"cwd":"/home/bbeierle12/project","model":"gpt-5.4"}}"#,
+            &mut ctx,
+        )
+        .is_none());
+
+        let user = parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T19:58:00Z","type":"event_msg","payload":{"type":"user_message","message":"Inspect this repo and summarize the current build status."}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(user.message_type, MessageType::UserPrompt);
+        assert_eq!(user.session_id, "019cc4ba-52cf-7482-b16e-696cdb66193d");
+        assert!(user.counts_as_message);
+        assert_eq!(user.model, "gpt-5.4");
+        assert_eq!(user.cwd, "/home/bbeierle12/project");
+
+        let usage = parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T19:58:05Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":1200,"cached_input_tokens":300,"output_tokens":220,"reasoning_output_tokens":40,"total_tokens":1460}}}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(usage.message_type, MessageType::Assistant);
+        assert!(!usage.counts_as_message);
+        assert_eq!(usage.input_tokens, 1200);
+        assert_eq!(usage.cache_read_tokens, 300);
+        assert_eq!(usage.output_tokens, 220);
+        assert_eq!(usage.reasoning_output_tokens, 40);
+    }
+
+    #[test]
+    fn parses_function_call_and_output() {
+        let mut ctx = ParseContext {
+            session_id: "s1".to_string(),
+            cwd: "/repo".to_string(),
+            model: "gpt-5.4".to_string(),
+        };
+
+        let call = parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T20:00:00Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call_1","arguments":"{\"cmd\":\"cargo test\"}"}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(call.tool_names, vec!["exec_command"]);
+        assert_eq!(call.tool_use_ids, vec!["call_1"]);
+        let details = call.tool_input_details.unwrap();
+        assert_eq!(details.bash_commands, vec!["cargo test"]);
+
+        let output = parse_line_with_context(
+            r#"{"timestamp":"2026-03-06T20:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":{"stdout":"ok","exit_code":0}}}"#,
+            &mut ctx,
+        )
+        .unwrap();
+        assert_eq!(output.message_type, MessageType::ToolResult);
+        assert_eq!(output.tool_use_ids, vec!["call_1"]);
+        assert_eq!(output.is_tool_error, Some(false));
+        assert_eq!(
+            output.tool_output_details.unwrap().bash_return_code,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parses_custom_apply_patch_call() {
+        let mut ctx = ParseContext {
+            session_id: "s1".to_string(),
+            cwd: "/repo".to_string(),
+            model: "gpt-5.4".to_string(),
+        };
+        let patch = "*** Begin Patch\n*** Update File: src/main.rs\n+fn main() {}\n*** End Patch";
+        let line = format!(
+            r#"{{"timestamp":"2026-03-06T20:00:00Z","type":"response_item","payload":{{"type":"custom_tool_call","name":"apply_patch","call_id":"patch_1","input":{}}}}}"#,
+            serde_json::to_string(patch).unwrap()
+        );
+        let rec = parse_line_with_context(&line, &mut ctx).unwrap();
+        let details = rec.tool_input_details.unwrap();
+        assert_eq!(
+            details.file_paths,
+            vec![("src/main.rs".to_string(), "apply_patch".to_string())]
+        );
+    }
+
+    #[test]
+    fn short_project_name_uses_home_relative_form() {
         let home = dirs::home_dir().unwrap().to_string_lossy().to_string();
         assert_eq!(short_project_name(&home), "~");
         assert_eq!(
-            short_project_name(&format!("{}/Agent-Shell", home)),
-            "Agent-Shell"
+            short_project_name(&format!("{}/Downloads/codex-usage-monitor", home)),
+            "Downloads/codex-usage-monitor"
         );
-    }
-
-    // ── Assistant line tests (regression) ──
-
-    #[test]
-    fn test_parse_line_non_assistant() {
-        // "user" lines now parse — but a "progress" line should still return None
-        let line = r#"{"type":"progress","sessionId":"abc","timestamp":"2026-03-03T00:00:00Z","cwd":"/tmp","data":{}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_assistant_with_usage() {
-        let line = r#"{"type":"assistant","sessionId":"abc-123","timestamp":"2026-03-03T10:30:00Z","cwd":"/home/user/proj","uuid":"u1","parentUuid":"p1","message":{"model":"claude-opus-4-6","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":100,"output_tokens":200,"cache_creation_input_tokens":50,"cache_read_input_tokens":1000}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::Assistant);
-        assert_eq!(rec.session_id, "abc-123");
-        assert_eq!(rec.model, "claude-opus-4-6");
-        assert_eq!(rec.input_tokens, 100);
-        assert_eq!(rec.output_tokens, 200);
-        assert_eq!(rec.cache_creation_tokens, 50);
-        assert_eq!(rec.cache_read_tokens, 1000);
-        assert_eq!(rec.uuid, "u1");
-        assert_eq!(rec.parent_uuid, "p1");
-    }
-
-    #[test]
-    fn test_parse_line_empty_string() {
-        assert!(parse_line("").is_none());
-    }
-
-    #[test]
-    fn test_parse_line_whitespace_only() {
-        assert!(parse_line("   \n").is_none());
-    }
-
-    #[test]
-    fn test_parse_line_invalid_json() {
-        assert!(parse_line("{not json}").is_none());
-    }
-
-    #[test]
-    fn test_parse_line_missing_usage() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","content":[]}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_missing_session_id() {
-        let line = r#"{"type":"assistant","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_missing_timestamp() {
-        let line = r#"{"type":"assistant","sessionId":"abc","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_zero_tokens() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.input_tokens, 0);
-        assert_eq!(rec.output_tokens, 0);
-        assert_eq!(rec.cache_creation_tokens, 0);
-        assert_eq!(rec.cache_read_tokens, 0);
-    }
-
-    #[test]
-    fn test_parse_line_extracts_tool_names() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[{"type":"tool_use","name":"Bash","id":"t1","input":{}},{"type":"text","text":"hello"},{"type":"tool_use","name":"Read","id":"t2","input":{}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.tool_names, vec!["Bash", "Read"]);
-        assert_eq!(rec.tool_use_ids, vec!["t1", "t2"]);
-    }
-
-    #[test]
-    fn test_parse_line_no_tool_use_empty_vec() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert!(rec.tool_names.is_empty());
-        assert!(rec.tool_use_ids.is_empty());
-    }
-
-    #[test]
-    fn test_parse_line_empty_content_array() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert!(rec.tool_names.is_empty());
-    }
-
-    #[test]
-    fn test_parse_line_extracts_git_branch() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","gitBranch":"feature/auth","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.git_branch, "feature/auth");
-    }
-
-    #[test]
-    fn test_parse_line_missing_git_branch_defaults_empty() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.git_branch, "");
-    }
-
-    #[test]
-    fn test_parse_line_skips_streaming_intermediate() {
-        // Assistant line without stop_reason (streaming intermediate) — should be skipped
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":100,"output_tokens":50}}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_skips_null_stop_reason() {
-        // Assistant line with stop_reason: null (streaming intermediate) — should be skipped
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":null,"content":[{"type":"text","text":"partial"}],"usage":{"input_tokens":100,"output_tokens":50}}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    #[test]
-    fn test_parse_line_accepts_tool_use_stop_reason() {
-        // stop_reason: "tool_use" is a valid final line
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash","id":"t1","input":{}}],"usage":{"input_tokens":100,"output_tokens":50}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::Assistant);
-        assert_eq!(rec.tool_names, vec!["Bash"]);
-    }
-
-    #[test]
-    fn test_parse_line_accepts_max_tokens_stop_reason() {
-        // stop_reason: "max_tokens" is a valid final line
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"max_tokens","content":[],"usage":{"input_tokens":100,"output_tokens":32000}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.output_tokens, 32000);
-    }
-
-    // ── Assistant text length ──
-
-    #[test]
-    fn test_parse_assistant_text_length() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello world!"}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.text_length, 12); // "Hello world!" = 12 chars
-    }
-
-    #[test]
-    fn test_parse_assistant_multiple_text_blocks() {
-        let line = r#"{"type":"assistant","sessionId":"abc","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello"},{"type":"text","text":" world"}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.text_length, 11); // "Hello" + " world" = 5 + 6
-    }
-
-    // ── User prompt tests ──
-
-    #[test]
-    fn test_parse_user_prompt_string_content() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","uuid":"u1","parentUuid":"p1","message":{"role":"user","content":"Fix the bug"}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::UserPrompt);
-        assert_eq!(rec.session_id, "s1");
-        assert_eq!(rec.text_length, 11); // "Fix the bug" = 11 chars
-        assert_eq!(rec.uuid, "u1");
-        assert_eq!(rec.parent_uuid, "p1");
-        assert_eq!(rec.input_tokens, 0);
-        assert_eq!(rec.output_tokens, 0);
-        assert!(rec.model.is_empty());
-        assert!(rec.is_tool_error.is_none());
-    }
-
-    #[test]
-    fn test_parse_user_prompt_list_content() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","uuid":"u2","parentUuid":"p2","message":{"role":"user","content":[{"type":"text","text":"Hello world"}]}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::UserPrompt);
-        assert_eq!(rec.text_length, 11); // "Hello world"
-    }
-
-    #[test]
-    fn test_parse_user_prompt_empty_string() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","uuid":"u3","parentUuid":"p3","message":{"role":"user","content":""}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::UserPrompt);
-        assert_eq!(rec.text_length, 0);
-    }
-
-    #[test]
-    fn test_parse_user_prompt_missing_session_id() {
-        let line = r#"{"type":"user","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"role":"user","content":"hi"}}"#;
-        assert!(parse_line(line).is_none());
-    }
-
-    // ── Tool result tests ──
-
-    #[test]
-    fn test_parse_tool_result_success() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u4","parentUuid":"p4","toolUseResult":{"stdout":"output","stderr":"","interrupted":false},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_abc123","is_error":false,"content":"command output here"}]}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::ToolResult);
-        assert_eq!(rec.session_id, "s1");
-        assert_eq!(rec.tool_use_ids, vec!["toolu_abc123"]);
-        assert_eq!(rec.is_tool_error, Some(false));
-        assert_eq!(rec.text_length, 19); // "command output here"
-        assert_eq!(rec.input_tokens, 0);
-    }
-
-    #[test]
-    fn test_parse_tool_result_error() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u5","parentUuid":"p5","toolUseResult":{"stdout":"","stderr":"err"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_def456","is_error":true,"content":"Error: file not found"}]}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::ToolResult);
-        assert_eq!(rec.is_tool_error, Some(true));
-        assert_eq!(rec.tool_use_ids, vec!["toolu_def456"]);
-        assert_eq!(rec.text_length, 21); // "Error: file not found"
-    }
-
-    #[test]
-    fn test_parse_tool_result_null_is_error() {
-        // is_error can be null (None in JSON) — treat as not-error
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u6","parentUuid":"p6","toolUseResult":{"filenames":["a.rs"]},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_xyz","is_error":null,"content":"file contents"}]}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.is_tool_error, Some(false)); // null → not error
-    }
-
-    #[test]
-    fn test_parse_tool_result_list_content() {
-        // tool_result content can be a list of text blocks
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u7","parentUuid":"p7","toolUseResult":{"status":"completed"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_agent","is_error":false,"content":[{"type":"text","text":"Result: "},{"type":"text","text":"success"}]}]}}"#;
-        let rec = parse_line(line).unwrap();
-        // "Result: " = 8 chars, "success" = 7 chars = 15
-        assert_eq!(rec.text_length, 15);
-    }
-
-    #[test]
-    fn test_parse_tool_result_missing_tool_use_result_field() {
-        // user line without toolUseResult → parsed as user prompt, not tool result
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","uuid":"u8","parentUuid":"p8","message":{"role":"user","content":"hello"}}"#;
-        let rec = parse_line(line).unwrap();
-        assert_eq!(rec.message_type, MessageType::UserPrompt);
-    }
-
-    // ── parse_buffer with mixed types ──
-
-    #[test]
-    fn test_parse_buffer_mixed() {
-        let buf = [
-            "",                               // blank
-            r#"{"type":"progress","data":{}}"#, // ignored type
-            "{bad json}",                     // invalid
-            r#"{"type":"user","sessionId":"a","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","uuid":"u1","parentUuid":"p1","message":{"role":"user","content":"hello"}}"#, // user prompt
-            r#"{"type":"assistant","sessionId":"a","timestamp":"2026-03-03T10:01:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#, // assistant
-            "   ",                            // whitespace
-            r#"{"type":"user","sessionId":"a","timestamp":"2026-03-03T10:02:00Z","cwd":"/tmp","uuid":"u2","parentUuid":"p2","toolUseResult":{"stdout":"ok"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"done"}]}}"#, // tool result
-        ].join("\n");
-
-        let recs = parse_buffer(&buf);
-        assert_eq!(recs.len(), 3);
-        assert_eq!(recs[0].message_type, MessageType::UserPrompt);
-        assert_eq!(recs[1].message_type, MessageType::Assistant);
-        assert_eq!(recs[2].message_type, MessageType::ToolResult);
-    }
-
-    #[test]
-    fn test_parse_buffer_only_assistant_unchanged() {
-        // Existing behavior: buffer with only assistant lines still works
-        let buf = [
-            r#"{"type":"assistant","sessionId":"a","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}"#,
-            r#"{"type":"assistant","sessionId":"b","timestamp":"2026-03-03T11:00:00Z","cwd":"/tmp","message":{"model":"opus","role":"assistant","stop_reason":"end_turn","content":[],"usage":{"input_tokens":30,"output_tokens":40}}}"#,
-        ].join("\n");
-
-        let recs = parse_buffer(&buf);
-        assert_eq!(recs.len(), 2);
-        assert_eq!(recs[0].session_id, "a");
-        assert_eq!(recs[1].session_id, "b");
-    }
-
-    // ── Tool input extraction tests ──
-
-    #[test]
-    fn test_extract_bash_command() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Bash","id":"t1","input":{"command":"git status"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.bash_commands, vec!["git status"]);
-    }
-
-    #[test]
-    fn test_extract_read_file_path() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","id":"t1","input":{"file_path":"/src/main.rs"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.file_paths, vec![("/src/main.rs".to_string(), "Read".to_string())]);
-    }
-
-    #[test]
-    fn test_extract_edit_sizes() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Edit","id":"t1","input":{"file_path":"/a.rs","old_string":"hello","new_string":"hello world"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.edit_sizes, vec![(5, 11)]);
-        assert_eq!(details.file_paths[0].1, "Edit");
-    }
-
-    #[test]
-    fn test_extract_grep_pattern() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Grep","id":"t1","input":{"pattern":"fn main","path":"/src"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.search_patterns, vec!["fn main"]);
-        assert_eq!(details.file_paths, vec![("/src".to_string(), "Grep".to_string())]);
-    }
-
-    #[test]
-    fn test_extract_web_fetch_url() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"WebFetch","id":"t1","input":{"url":"https://example.com","prompt":"read it"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.urls, vec!["https://example.com"]);
-    }
-
-    #[test]
-    fn test_extract_web_search_query() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"WebSearch","id":"t1","input":{"query":"rust async"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.web_queries, vec!["rust async"]);
-    }
-
-    #[test]
-    fn test_extract_agent_spawn() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Agent","id":"t1","input":{"subagent_type":"Explore","description":"find files","model":"haiku"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.subagent_spawns.len(), 1);
-        assert_eq!(details.subagent_spawns[0].subagent_type, "Explore");
-        assert_eq!(details.subagent_spawns[0].model, Some("haiku".to_string()));
-    }
-
-    #[test]
-    fn test_extract_multiple_tools() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","name":"Read","id":"t1","input":{"file_path":"/a.rs"}},{"type":"tool_use","name":"Write","id":"t2","input":{"file_path":"/b.rs","content":"hello"}}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_input_details.unwrap();
-        assert_eq!(details.file_paths.len(), 2);
-        assert_eq!(details.file_paths[0], ("/a.rs".to_string(), "Read".to_string()));
-        assert_eq!(details.file_paths[1], ("/b.rs".to_string(), "Write".to_string()));
-    }
-
-    #[test]
-    fn test_no_tool_input_when_no_tools() {
-        let line = r#"{"type":"assistant","sessionId":"s1","timestamp":"2026-03-03T10:00:00Z","cwd":"/tmp","message":{"model":"sonnet","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":10,"output_tokens":20}}}"#;
-        let rec = parse_line(line).unwrap();
-        assert!(rec.tool_input_details.is_none());
-    }
-
-    #[test]
-    fn test_tool_output_bash_stdout() {
-        let line = r#"{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u1","parentUuid":"p1","toolUseResult":{"stdout":"hello world","returnCode":0},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"hello world"}]}}"#;
-        let rec = parse_line(line).unwrap();
-        let details = rec.tool_output_details.unwrap();
-        assert_eq!(details.bash_stdout, Some("hello world".to_string()));
-        assert_eq!(details.bash_return_code, Some(0));
-    }
-
-    #[test]
-    fn test_tool_output_truncates_stdout() {
-        let long_output = "x".repeat(1000);
-        let line = format!(
-            r#"{{"type":"user","sessionId":"s1","timestamp":"2026-03-03T10:05:00Z","cwd":"/tmp","uuid":"u1","parentUuid":"p1","toolUseResult":{{"stdout":"{}","returnCode":0}},"message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}}]}}}}"#,
-            long_output
-        );
-        let rec = parse_line(&line).unwrap();
-        let details = rec.tool_output_details.unwrap();
-        assert_eq!(details.bash_stdout.as_ref().unwrap().len(), 500);
     }
 }

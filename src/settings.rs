@@ -82,16 +82,16 @@ pub struct Settings {
     pub window_height: f32,
 
     // Model pricing
-    pub opus_pricing: ModelPricing,
-    pub sonnet_pricing: ModelPricing,
-    pub haiku_pricing: ModelPricing,
+    pub gpt5_pricing: ModelPricing,
+    pub gpt5_mini_pricing: ModelPricing,
+    pub gpt5_nano_pricing: ModelPricing,
 
     // Plan usage limits
     pub plan_tier: PlanTier,
     pub usage_window_hours: f64,
-    pub opus_output_limit: u64,
-    pub sonnet_output_limit: u64,
-    pub haiku_output_limit: u64,
+    pub gpt5_output_limit: u64,
+    pub gpt5_mini_output_limit: u64,
+    pub gpt5_nano_output_limit: u64,
 }
 
 impl Default for Settings {
@@ -106,29 +106,29 @@ impl Default for Settings {
             idle_gap_minutes: 5,
             window_width: 600.0,
             window_height: 720.0,
-            opus_pricing: ModelPricing {
-                input_per_m: 15.0,
-                output_per_m: 75.0,
-                cache_write_per_m: 18.75,
-                cache_read_per_m: 1.50,
+            gpt5_pricing: ModelPricing {
+                input_per_m: 1.25,
+                output_per_m: 10.0,
+                cache_write_per_m: 0.0,
+                cache_read_per_m: 0.125,
             },
-            sonnet_pricing: ModelPricing {
-                input_per_m: 3.0,
-                output_per_m: 15.0,
-                cache_write_per_m: 3.75,
-                cache_read_per_m: 0.30,
+            gpt5_mini_pricing: ModelPricing {
+                input_per_m: 0.25,
+                output_per_m: 2.0,
+                cache_write_per_m: 0.0,
+                cache_read_per_m: 0.025,
             },
-            haiku_pricing: ModelPricing {
-                input_per_m: 0.80,
-                output_per_m: 4.0,
-                cache_write_per_m: 1.0,
-                cache_read_per_m: 0.08,
+            gpt5_nano_pricing: ModelPricing {
+                input_per_m: 0.05,
+                output_per_m: 0.4,
+                cache_write_per_m: 0.0,
+                cache_read_per_m: 0.005,
             },
             plan_tier: PlanTier::default(),
             usage_window_hours: 5.0,
-            opus_output_limit: 2_000_000,
-            sonnet_output_limit: 8_000_000,
-            haiku_output_limit: 16_000_000,
+            gpt5_output_limit: 2_000_000,
+            gpt5_mini_output_limit: 8_000_000,
+            gpt5_nano_output_limit: 16_000_000,
         }
     }
 }
@@ -136,12 +136,12 @@ impl Default for Settings {
 impl Settings {
     /// Returns (input_per_m, output_per_m, cache_write_per_m, cache_read_per_m) for a model.
     pub fn cost_rates(&self, model: &str) -> (f64, f64, f64, f64) {
-        let p = if model.contains("opus") {
-            &self.opus_pricing
-        } else if model.contains("haiku") {
-            &self.haiku_pricing
+        let p = if model.contains("nano") {
+            &self.gpt5_nano_pricing
+        } else if model.contains("mini") {
+            &self.gpt5_mini_pricing
         } else {
-            &self.sonnet_pricing // default to sonnet-tier
+            &self.gpt5_pricing
         };
         (p.input_per_m, p.output_per_m, p.cache_write_per_m, p.cache_read_per_m)
     }
@@ -152,34 +152,37 @@ impl Settings {
         model: &str,
         input: u64,
         output: u64,
+        reasoning_output: u64,
         cache_creation: u64,
         cache_read: u64,
     ) -> f64 {
         let (inp_rate, out_rate, cw_rate, cr_rate) = self.cost_rates(model);
-        (input as f64 * inp_rate
-            + output as f64 * out_rate
+        let uncached_input = input.saturating_sub(cache_read);
+        (uncached_input as f64 * inp_rate
+            + (output + reasoning_output) as f64 * out_rate
             + cache_creation as f64 * cw_rate
             + cache_read as f64 * cr_rate)
             / 1_000_000.0
     }
 
     /// Returns the output token limit for a model within the usage window.
+    #[allow(dead_code)]
     pub fn output_limit_for_model(&self, model: &str) -> u64 {
-        if model.contains("opus") {
-            self.opus_output_limit
-        } else if model.contains("haiku") {
-            self.haiku_output_limit
+        if model.contains("nano") {
+            self.gpt5_nano_output_limit
+        } else if model.contains("mini") {
+            self.gpt5_mini_output_limit
         } else {
-            self.sonnet_output_limit
+            self.gpt5_output_limit
         }
     }
 
     /// Apply default limits from the current plan tier.
     pub fn apply_tier_defaults(&mut self) {
-        let (opus, sonnet, haiku) = self.plan_tier.default_limits();
-        self.opus_output_limit = opus;
-        self.sonnet_output_limit = sonnet;
-        self.haiku_output_limit = haiku;
+        let (gpt5, gpt5_mini, gpt5_nano) = self.plan_tier.default_limits();
+        self.gpt5_output_limit = gpt5;
+        self.gpt5_mini_output_limit = gpt5_mini;
+        self.gpt5_nano_output_limit = gpt5_nano;
     }
 
     /// Validate settings. Returns errors for invalid combinations.
@@ -209,9 +212,9 @@ impl Settings {
 
         // Pricing must be non-negative
         for (name, p) in [
-            ("Opus", &self.opus_pricing),
-            ("Sonnet", &self.sonnet_pricing),
-            ("Haiku", &self.haiku_pricing),
+            ("GPT-5", &self.gpt5_pricing),
+            ("GPT-5 mini", &self.gpt5_mini_pricing),
+            ("GPT-5 nano", &self.gpt5_nano_pricing),
         ] {
             if p.input_per_m < 0.0
                 || p.output_per_m < 0.0
@@ -238,7 +241,7 @@ impl Settings {
     pub fn path() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_default()
-            .join(".config/claude-usage-card/settings.json")
+            .join(".config/codex-usage-monitor/settings.json")
     }
 
     /// Load settings from disk, falling back to defaults.
@@ -292,7 +295,7 @@ mod tests {
     #[test]
     fn validate_negative_pricing() {
         let mut s = Settings::default();
-        s.opus_pricing.input_per_m = -1.0;
+        s.gpt5_pricing.input_per_m = -1.0;
         assert!(!s.validate().is_empty());
     }
 
@@ -311,25 +314,32 @@ mod tests {
     }
 
     #[test]
-    fn estimate_cost_sonnet() {
+    fn estimate_cost_gpt5_mini() {
         let s = Settings::default();
-        let cost = s.estimate_cost("sonnet", 1_000_000, 0, 0, 0);
-        assert!((cost - 3.0).abs() < 0.001);
+        let cost = s.estimate_cost("gpt-5-mini", 1_000_000, 0, 0, 0, 0);
+        assert!((cost - 0.25).abs() < 0.001);
     }
 
     #[test]
-    fn estimate_cost_opus() {
+    fn estimate_cost_gpt5_output() {
         let s = Settings::default();
-        let cost = s.estimate_cost("opus", 0, 1_000_000, 0, 0);
-        assert!((cost - 75.0).abs() < 0.001);
+        let cost = s.estimate_cost("gpt-5", 0, 1_000_000, 0, 0, 0);
+        assert!((cost - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn estimate_cost_accounts_for_cached_input_and_reasoning() {
+        let s = Settings::default();
+        let cost = s.estimate_cost("gpt-5", 1_000_000, 100_000, 50_000, 0, 250_000);
+        // (750k uncached * 1.25 + 150k output * 10 + 250k cached * 0.125) / 1M
+        assert!((cost - 2.46875).abs() < 0.0001);
     }
 
     #[test]
     fn cost_rates_unknown() {
         let s = Settings::default();
         let (inp, _, _, _) = s.cost_rates("unknown-model");
-        // Should default to sonnet-tier
-        assert!((inp - 3.0).abs() < 0.001);
+        assert!((inp - 1.25).abs() < 0.001);
     }
 
     #[test]

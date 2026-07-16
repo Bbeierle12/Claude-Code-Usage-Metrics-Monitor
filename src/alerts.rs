@@ -49,11 +49,11 @@ impl AlertState {
 
         let (title, urgency) = match level {
             ThresholdLevel::Warn => (
-                format!("Claude Code usage warning: ${:.2} today", current_cost),
+                format!("Codex usage warning: ${:.2} today", current_cost),
                 notify_rust::Urgency::Normal,
             ),
             ThresholdLevel::Critical => (
-                format!("Claude Code usage CRITICAL: ${:.2} today", current_cost),
+                format!("Codex usage CRITICAL: ${:.2} today", current_cost),
                 notify_rust::Urgency::Critical,
             ),
         };
